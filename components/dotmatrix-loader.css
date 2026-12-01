@@ -1,0 +1,107 @@
+.dmx-root {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  --dmx-cycle: 1500ms;
+  --dmx-opacity-base: 0.16;
+  --dmx-opacity-mid: 0.32;
+  --dmx-opacity-peak: 1;
+  --dmx-halo-level: 0;
+}
+
+.dmx-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-rows: repeat(5, minmax(0, 1fr));
+}
+
+.dmx-dot {
+  border-radius: 999px;
+  clip-path: none;
+  display: block;
+  background: var(--dmx-dot-fill, currentColor);
+  opacity: calc(0.5 * (var(--dmx-opacity-base) + var(--dmx-opacity-mid)));
+  --dmx-bloom-level: 0;
+  transform-origin: center;
+  transform: none;
+  will-change: opacity;
+}
+
+.dmx-dot.dmx-inactive {
+  opacity: 0 !important;
+  pointer-events: none;
+}
+
+.dmx-root.dmx-muted {
+  opacity: 0.55;
+}
+
+.dmx-root.dmx-dot-shape-circle .dmx-dot {
+  border-radius: 999px;
+  clip-path: none;
+}
+
+.dmx-root.dmx-dot-shape-square .dmx-dot {
+  border-radius: 0;
+  clip-path: none;
+}
+
+.dmx-root.dmx-dot-shape-rounded .dmx-dot {
+  border-radius: 25%;
+  clip-path: none;
+}
+
+.dmx-root.dmx-dot-shape-diamond .dmx-dot {
+  border-radius: 0;
+  clip-path: none;
+  transform: rotate(45deg) scale(0.7071067812);
+}
+
+.dmx-bloom .dmx-dot {
+  filter:
+    drop-shadow(
+      0 0
+      calc(
+        var(--dmx-dot-size, 3px) * 0.75 *
+          max(var(--dmx-bloom-level, 0), var(--dmx-halo-level, 0))
+      )
+      currentColor
+    )
+    drop-shadow(
+      0 0
+      calc(
+        var(--dmx-dot-size, 3px) * 1.35 *
+          max(var(--dmx-bloom-level, 0), var(--dmx-halo-level, 0))
+      )
+      currentColor
+    );
+  will-change: opacity, filter;
+}
+
+.dmx-root.dmx-halo-wide.dmx-bloom .dmx-dot {
+  filter:
+    drop-shadow(
+      0 0
+      calc(
+        var(--dmx-dot-size, 3px) * 0.92 *
+          max(var(--dmx-bloom-level, 0), var(--dmx-halo-level, 0))
+      )
+      currentColor
+    )
+    drop-shadow(
+      0 0
+      calc(
+        var(--dmx-dot-size, 3px) * 1.62 *
+          max(var(--dmx-bloom-level, 0), var(--dmx-halo-level, 0))
+      )
+      currentColor
+    );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dmx-dot {
+    animation: none !important;
+    transition: none !important;
+  }
+}

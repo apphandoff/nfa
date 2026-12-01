@@ -114,3 +114,15 @@ drop policy if exists "owner board assets delete" on storage.objects;
 create policy "owner board assets delete" on storage.objects
   for delete to authenticated
   using (bucket_id = 'board-assets' and (storage.foldername(name))[1] = (select auth.uid())::text);
+
+-- 6. Explicit service_role grants for server-side personal PIN API routes
+grant usage on schema public to service_role;
+grant all on table
+  public.tasks,
+  public.canvases,
+  public.user_settings,
+  public.personal_settings,
+  public.boards,
+  public.board_records
+to service_role;
+
