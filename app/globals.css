@@ -4,6 +4,7 @@
   --font-sans: var(--font-maven), ui-sans-serif, system-ui, sans-serif;
   --font-display: var(--font-cormorant), Georgia, serif;
   --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+  --font-draw: var(--font-shantell), "Shantell Sans", "Comic Sans MS", cursive;
 }
 
 .font-display {

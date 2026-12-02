@@ -17,8 +17,14 @@ import {
   idbSet,
   type CachedCanvasSnapshot,
 } from '@/lib/sync/idb';
+import { writeLocalCanvases } from '@/lib/sync/local-cache';
 import { writeQueue } from '@/lib/sync/queue';
 import type { CanvasMeta } from '@/lib/types';
+
+function persistCanvasesMeta(list: CanvasMeta[]) {
+  writeLocalCanvases(list);
+  void idbSet(IDB_KEYS.canvases, list);
+}
 
 function sortCanvases(list: readonly CanvasMeta[]): CanvasMeta[] {
   return [...list].sort((a, b) => a.position - b.position);
@@ -30,7 +36,11 @@ interface CanvasesStore {
   snapshots: Record<string, CachedCanvasSnapshot>;
   renamingCanvasId: string | null;
 
-  hydrate: (canvases: CanvasMeta[], preferredActiveId?: string | null) => void;
+  hydrate: (
+    canvases: CanvasMeta[],
+    preferredActiveId?: string | null,
+    options?: { persist?: boolean }
+  ) => void;
   setActiveCanvas: (id: string) => void;
   setRenamingCanvasId: (id: string | null) => void;
   createCanvas: (initialName?: string, enterRename?: boolean) => CanvasMeta;
@@ -38,7 +48,10 @@ interface CanvasesStore {
   duplicateCanvas: (id: string) => Promise<CanvasMeta | null>;
   deleteCanvas: (id: string) => void;
   reorderCanvas: (activeId: string, targetIndex: number) => void;
-  prefetchSnapshot: (id: string) => Promise<CachedCanvasSnapshot | null>;
+  prefetchSnapshot: (
+    id: string,
+    options?: { forceRemote?: boolean }
+  ) => Promise<CachedCanvasSnapshot | null>;
   saveSnapshotLocal: (id: string, document: unknown, dirty?: boolean) => void;
   markSnapshotClean: (id: string, updatedAt: string) => void;
   checkRemoteUpdateOnFocus: (id: string) => Promise<boolean>;
@@ -53,7 +66,7 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
   snapshots: {},
   renamingCanvasId: null,
 
-  hydrate: (rawCanvases, preferredActiveId) => {
+  hydrate: (rawCanvases, preferredActiveId, options) => {
     const sorted = sortCanvases(rawCanvases);
     const active =
       (preferredActiveId && sorted.some((c) => c.id === preferredActiveId)
@@ -61,7 +74,9 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
         : sorted[0]?.id) ?? null;
 
     set({ canvases: sorted, activeCanvasId: active });
-    void idbSet(IDB_KEYS.canvases, sorted);
+    if (options?.persist !== false) {
+      persistCanvasesMeta(sorted);
+    }
   },
 
   setActiveCanvas: (id) => {
@@ -96,7 +111,7 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
         [id]: { document: null, updated_at: nowIso, dirty: false },
       },
     });
-    void idbSet(IDB_KEYS.canvases, next);
+    persistCanvasesMeta(next);
     useSettingsStore.getState().setLastCanvasId(id);
     if (useUiStore.getState().view === 'agenda') {
       useUiStore.getState().setView('agenda', id);
@@ -131,7 +146,7 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
       c.id === id ? { ...c, name, updated_at: nowIso } : c
     );
     set({ canvases: next, renamingCanvasId: null });
-    void idbSet(IDB_KEYS.canvases, next);
+    persistCanvasesMeta(next);
 
     if (existing.name !== name) {
       writeQueue.enqueue({
@@ -186,7 +201,7 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
         [newId]: { document: docCopy, updated_at: nowIso, dirty: false },
       },
     }));
-    void idbSet(IDB_KEYS.canvases, next);
+    persistCanvasesMeta(next);
     void idbSet(IDB_KEYS.canvas(newId), {
       document: docCopy,
       updated_at: nowIso,
@@ -252,7 +267,7 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
         snapshots: nextSnaps,
       };
     });
-    void idbSet(IDB_KEYS.canvases, remaining);
+    persistCanvasesMeta(remaining);
     if (wasActive && nextActive) {
       useSettingsStore.getState().setLastCanvasId(nextActive);
     }
@@ -276,7 +291,7 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
     }
 
     set({ canvases: next });
-    void idbSet(IDB_KEYS.canvases, next);
+    persistCanvasesMeta(next);
 
     if (renumbered) {
       writeQueue.enqueue({
@@ -302,23 +317,27 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
     }
   },
 
-  prefetchSnapshot: async (id) => {
-    const mem = get().snapshots[id];
-    if (mem) return mem;
+  prefetchSnapshot: async (id, options) => {
+    const forceRemote = Boolean(options?.forceRemote);
 
-    const inflight = inflightFetches.get(id);
+    if (!forceRemote) {
+      const mem = get().snapshots[id];
+      if (mem) return mem;
+    }
+
+    const fetchKey = forceRemote ? `${id}:force` : id;
+    const inflight = inflightFetches.get(fetchKey);
     if (inflight) return inflight;
 
     const promise = (async (): Promise<CachedCanvasSnapshot | null> => {
-      // Check IndexedDB first
+      // 100% cache-first for personal single-owner usage: if IndexedDB already holds this board,
+      // return immediately with ZERO Supabase egress unless the user explicitly requested a cloud sync.
       const cached = await idbGet<CachedCanvasSnapshot>(IDB_KEYS.canvas(id));
-      if (cached) {
+      if (cached && !forceRemote) {
         set((state) => ({
           snapshots: { ...state.snapshots, [id]: cached },
         }));
-        if (cached.dirty || useUiStore.getState().previewMode) {
-          return cached;
-        }
+        return cached;
       }
 
       if (useUiStore.getState().previewMode) {
@@ -334,9 +353,10 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
       }
 
       try {
-        const res = await fetch(
-          `/api/boards/${encodeURIComponent(id)}/records`
-        );
+        const url = forceRemote
+          ? `/api/boards/${encodeURIComponent(id)}/records?fresh=1`
+          : `/api/boards/${encodeURIComponent(id)}/records`;
+        const res = await fetch(url);
         if (!res.ok) {
           return cached ?? null;
         }
@@ -347,7 +367,17 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
         };
 
         if (body.localOnly || !body.snapshot) {
-          return cached ?? null;
+          // Cache empty marker locally so we don't keep hitting Supabase for a blank board
+          const emptyCached: CachedCanvasSnapshot = cached ?? {
+            document: null,
+            updated_at: body.updated_at ?? new Date().toISOString(),
+            dirty: false,
+          };
+          set((state) => ({
+            snapshots: { ...state.snapshots, [id]: emptyCached },
+          }));
+          void idbSet(IDB_KEYS.canvas(id), emptyCached);
+          return emptyCached;
         }
 
         const remote: CachedCanvasSnapshot = {
@@ -356,8 +386,8 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
           dirty: false,
         };
 
-        // Last-write-wins by updated_at
-        if (cached && cached.updated_at > remote.updated_at && cached.dirty) {
+        // Last-write-wins if local has unsynced edits
+        if (cached && cached.dirty) {
           return cached;
         }
 
@@ -370,10 +400,10 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
         return cached ?? null;
       }
     })().finally(() => {
-      inflightFetches.delete(id);
+      inflightFetches.delete(fetchKey);
     });
 
-    inflightFetches.set(id, promise);
+    inflightFetches.set(fetchKey, promise);
     return promise;
   },
 

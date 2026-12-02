@@ -35,6 +35,7 @@ import {
   readShapeText,
 } from '@/lib/canvas/records-adapter';
 import { useCanvasStore } from '@/lib/canvas/store';
+import { extractTldrawFromDataTransfer } from '@/lib/canvas/tldraw-clipboard';
 import {
   FONT_FAMILY_BY_TOKEN,
   FONT_SIZE_BY_SIZE,
@@ -50,6 +51,7 @@ import {
   type TLImageShape,
   type TLLineShape,
   type TLNoteShape,
+  type TLRichTextDoc,
   type TLShapeRecord,
   type TLTextShape,
   type TLVec,
@@ -95,12 +97,100 @@ interface DragSession {
 function getStrokeDashArray(dash: TLDashStyle, strokeWidth: number): string | undefined {
   switch (dash) {
     case 'dashed':
-      return `${Math.max(6, strokeWidth * 2.4)} ${Math.max(4, strokeWidth * 1.8)}`;
+      return `${Math.max(6, strokeWidth * 2.4).toFixed(1)} ${Math.max(5, strokeWidth * 2.1).toFixed(1)}`;
     case 'dotted':
-      return `0.5 ${Math.max(5, strokeWidth * 2.2)}`;
+      return `0.1 ${Math.max(4.5, strokeWidth * 2.5).toFixed(1)}`;
     default:
       return undefined;
   }
+}
+
+interface RichTextMark {
+  type?: string;
+  attrs?: Record<string, unknown>;
+}
+
+interface RichTextChildNode {
+  type?: string;
+  text?: string;
+  marks?: RichTextMark[];
+}
+
+function renderRichTextContent(
+  props: Record<string, unknown>,
+  theme: 'space' | 'paper'
+): React.ReactNode {
+  const rt = props.richText as TLRichTextDoc | undefined;
+  const linkColor = theme === 'space' ? '#60a5fa' : '#2563eb';
+
+  if (rt && typeof rt === 'object' && Array.isArray(rt.content) && rt.content.length > 0) {
+    return rt.content.map((block, blockIdx) => {
+      const children = Array.isArray(block?.content)
+        ? (block.content as RichTextChildNode[])
+        : [];
+      if (children.length === 0) {
+        return (
+          <p key={blockIdx} style={{ margin: 0, minHeight: '1.35em' }}>
+            {'\u00A0'}
+          </p>
+        );
+      }
+
+      return (
+        <p key={blockIdx} style={{ margin: 0, minHeight: '1.35em' }}>
+          {children.map((node, nodeIdx) => {
+            if (node?.type === 'hardBreak') {
+              return <br key={nodeIdx} />;
+            }
+            const text = typeof node?.text === 'string' ? node.text : '';
+            const marks = Array.isArray(node?.marks) ? node.marks : [];
+            if (marks.length === 0) {
+              return <span key={nodeIdx}>{text}</span>;
+            }
+
+            const style: React.CSSProperties = {};
+            const decorations: string[] = [];
+
+            for (const mark of marks) {
+              if (!mark?.type) continue;
+              if (mark.type === 'link') {
+                style.color = linkColor;
+                decorations.push('underline');
+                style.textUnderlineOffset = '2px';
+                style.textDecorationThickness = '1.5px';
+              } else if (mark.type === 'code') {
+                style.fontFamily = FONT_FAMILY_BY_TOKEN.mono;
+                style.fontSize = '0.92em';
+              } else if (mark.type === 'bold' || mark.type === 'strong') {
+                style.fontWeight = 700;
+              } else if (mark.type === 'italic' || mark.type === 'em') {
+                style.fontStyle = 'italic';
+              } else if (mark.type === 'strike') {
+                decorations.push('line-through');
+              } else if (mark.type === 'highlight') {
+                style.backgroundColor =
+                  theme === 'space' ? 'rgba(250, 204, 21, 0.25)' : 'rgba(254, 240, 138, 0.75)';
+                style.borderRadius = '2px';
+              }
+            }
+
+            if (decorations.length > 0) {
+              style.textDecoration = decorations.join(' ');
+            }
+
+            return (
+              <span key={nodeIdx} style={style}>
+                {text}
+              </span>
+            );
+          })}
+        </p>
+      );
+    });
+  }
+
+  const plain = readShapeText(props);
+  return plain || ' ';
 }
 
 function isSafeImageSrc(src: string | null | undefined): src is string {
@@ -384,13 +474,8 @@ export function CanvasRenderer({
         }
         return;
       }
-      if (mod && e.key.toLowerCase() === 'v') {
-        if (store.clipboard.length > 0) {
-          e.preventDefault();
-          store.pasteClipboard();
-        }
-        return;
-      }
+      // Do NOT preventDefault on mod+v here — let native `paste` fire so external tldraw.com
+      // clipboard payloads, images, and internal copies all work seamlessly.
       if (mod && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         store.selectAll();
@@ -494,17 +579,72 @@ export function CanvasRenderer({
 
     const onPaste = (e: ClipboardEvent) => {
       if (view !== 'agenda' || captureOpen) return;
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      for (const item of Array.from(items)) {
-        if (item.type.startsWith('image/')) {
-          const file = item.getAsFile();
-          if (file) {
-            e.preventDefault();
-            void onUploadImageFile(file);
-            return;
+
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (inEditable) return;
+
+      const dt = e.clipboardData;
+      const store = useCanvasStore.getState();
+
+      // 1. Real tldraw clipboard payload (from tldraw.com, copied JSON/markdown, or another nfa board)
+      const tldrawContent = extractTldrawFromDataTransfer(dt);
+      if (tldrawContent) {
+        e.preventDefault();
+        const rect = containerRef.current?.getBoundingClientRect();
+        const vw = rect?.width || 1280;
+        const vh = rect?.height || 800;
+        const centerWorld = screenToWorld({ x: vw / 2, y: vh / 2 }, store.camera);
+        const count = store.pasteTldrawClipboard(tldrawContent, {
+          targetCenter: centerWorld,
+          viewport: { w: vw, h: vh },
+        });
+        if (count > 0) {
+          useUiStore.getState().showToast({
+            message: count === 1 ? 'pasted 1 shape' : `pasted ${count} shapes`,
+            durationMs: 2200,
+          });
+        }
+        return;
+      }
+
+      // 2. Pasted image file
+      const items = dt?.items;
+      if (items) {
+        for (const item of Array.from(items)) {
+          if (item.type.startsWith('image/')) {
+            const file = item.getAsFile();
+            if (file) {
+              e.preventDefault();
+              void onUploadImageFile(file);
+              return;
+            }
           }
         }
+      }
+
+      // 3. Fallback to internal canvas clipboard if present
+      if (store.clipboard.length > 0) {
+        e.preventDefault();
+        store.pasteClipboard();
+        return;
+      }
+
+      // 4. Plain text paste -> create a text shape centered in viewport
+      const plain = dt?.getData('text/plain')?.trim();
+      if (plain) {
+        e.preventDefault();
+        const rect = containerRef.current?.getBoundingClientRect();
+        const vw = rect?.width || 1280;
+        const vh = rect?.height || 800;
+        const centerWorld = screenToWorld({ x: vw / 2, y: vh / 2 }, store.camera);
+        const created = store.createTextShape(centerWorld.x - 90, centerWorld.y - 16, plain);
+        store.setSelectedIds([created.id]);
       }
     };
 
@@ -1597,7 +1737,7 @@ export function CanvasRenderer({
           {label && !isEditing && (
             <foreignObject x={8} y={8} width={Math.max(1, w - 16)} height={Math.max(1, h - 16)}>
               <div
-                className="flex h-full w-full items-center justify-center overflow-hidden break-words whitespace-pre-wrap leading-snug"
+                className="flex h-full w-full flex-col items-center justify-center overflow-hidden break-words whitespace-pre-wrap leading-snug"
                 style={{
                   color: labelColor,
                   fontSize: `${fontSize}px`,
@@ -1610,7 +1750,7 @@ export function CanvasRenderer({
                       : 'center',
                 }}
               >
-                {label}
+                {renderRichTextContent(geo.props as Record<string, unknown>, theme)}
               </div>
             </foreignObject>
           )}
@@ -1679,10 +1819,12 @@ export function CanvasRenderer({
     if (shape.type === 'text') {
       const t = shape as TLTextShape;
       const swatch = getColorSwatch(t.props.color, theme);
+      const scale = t.props.scale || 1;
+      const unscaledFontSize = FONT_SIZE_BY_SIZE[t.props.size] ?? 24;
       const bounds = getShapeLocalBounds(t, records);
-      const text = readShapeText(t.props as Record<string, unknown>);
+      const unscaledW = Math.max(16, bounds.w / scale);
+      const unscaledH = Math.max(unscaledFontSize * 1.4, bounds.h / scale);
       const isEditing = editingId === t.id;
-      const fontSize = (FONT_SIZE_BY_SIZE[t.props.size] ?? 22) * (t.props.scale || 1);
 
       return (
         <g
@@ -1693,24 +1835,36 @@ export function CanvasRenderer({
           data-shape-type="text"
         >
           {!isEditing && (
-            <foreignObject x={0} y={0} width={bounds.w + 16} height={bounds.h + 16}>
-              <div
-                className="h-full w-full break-words whitespace-pre-wrap leading-[1.35]"
-                style={{
-                  color: swatch.solid,
-                  fontSize: `${fontSize}px`,
-                  fontFamily: FONT_FAMILY_BY_TOKEN[t.props.font],
-                  textAlign:
-                    t.props.textAlign === 'start'
-                      ? 'left'
-                      : t.props.textAlign === 'end'
-                      ? 'right'
-                      : 'center',
-                }}
+            <g transform={scale !== 1 ? `scale(${scale.toFixed(6)})` : undefined}>
+              <foreignObject
+                x={0}
+                y={0}
+                width={unscaledW + 12}
+                height={unscaledH + 16}
+                style={{ overflow: 'visible' }}
               >
-                {text || ' '}
-              </div>
-            </foreignObject>
+                <div
+                  style={{
+                    width: `${unscaledW}px`,
+                    color: swatch.solid,
+                    fontSize: `${unscaledFontSize}px`,
+                    lineHeight: 1.35,
+                    fontWeight: 500,
+                    fontFamily: FONT_FAMILY_BY_TOKEN[t.props.font],
+                    whiteSpace: t.props.autoSize ? 'pre' : 'pre-wrap',
+                    overflowWrap: t.props.autoSize ? 'normal' : 'break-word',
+                    textAlign:
+                      t.props.textAlign === 'start'
+                        ? 'left'
+                        : t.props.textAlign === 'end'
+                        ? 'right'
+                        : 'center',
+                  }}
+                >
+                  {renderRichTextContent(t.props as Record<string, unknown>, theme)}
+                </div>
+              </foreignObject>
+            </g>
           )}
         </g>
       );
@@ -1788,6 +1942,23 @@ export function CanvasRenderer({
         img.props.flipX || img.props.flipY
           ? `translate(${img.props.flipX ? img.props.w : 0}, ${img.props.flipY ? img.props.h : 0}) scale(${img.props.flipX ? -1 : 1}, ${img.props.flipY ? -1 : 1})`
           : undefined;
+      const crop = img.props.crop;
+      const clipId = `img-crop-${img.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+
+      let imgX = 0;
+      let imgY = 0;
+      let imgW = img.props.w;
+      let imgH = img.props.h;
+
+      if (crop && crop.topLeft && crop.bottomRight) {
+        const cw = Math.max(0.01, crop.bottomRight.x - crop.topLeft.x);
+        const ch = Math.max(0.01, crop.bottomRight.y - crop.topLeft.y);
+        imgW = img.props.w / cw;
+        imgH = img.props.h / ch;
+        imgX = -crop.topLeft.x * imgW;
+        imgY = -crop.topLeft.y * imgH;
+      }
+
       return (
         <g
           key={img.id}
@@ -1796,15 +1967,31 @@ export function CanvasRenderer({
           data-shape-id={img.id}
           data-shape-type="image"
         >
-          <g transform={flipTransform}>
+          {crop && (
+            <defs>
+              <clipPath id={clipId}>
+                {crop.isCircle ? (
+                  <ellipse
+                    cx={img.props.w / 2}
+                    cy={img.props.h / 2}
+                    rx={img.props.w / 2}
+                    ry={img.props.h / 2}
+                  />
+                ) : (
+                  <rect x={0} y={0} width={img.props.w} height={img.props.h} />
+                )}
+              </clipPath>
+            </defs>
+          )}
+          <g transform={flipTransform} clipPath={crop ? `url(#${clipId})` : undefined}>
             {safeSrc ? (
               <image
                 href={safeSrc}
-                x={0}
-                y={0}
-                width={img.props.w}
-                height={img.props.h}
-                preserveAspectRatio="xMidYMid slice"
+                x={imgX}
+                y={imgY}
+                width={imgW}
+                height={imgH}
+                preserveAspectRatio="none"
               />
             ) : (
               <rect

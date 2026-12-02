@@ -424,14 +424,14 @@ export const STROKE_WIDTH_BY_SIZE: Record<TLSizeStyle, number> = {
 };
 
 export const FONT_SIZE_BY_SIZE: Record<TLSizeStyle, number> = {
-  s: 16,
-  m: 22,
-  l: 32,
-  xl: 42,
+  s: 18,
+  m: 24,
+  l: 36,
+  xl: 44,
 };
 
 export const FONT_FAMILY_BY_TOKEN: Record<TLFontStyle, string> = {
-  draw: 'var(--font-display), "Cormorant Upright", Georgia, serif',
+  draw: 'var(--font-draw), "Shantell Sans", cursive',
   sans: 'var(--font-sans), "Maven Pro", ui-sans-serif, sans-serif',
   serif: 'var(--font-display), "Cormorant Upright", Georgia, serif',
   mono: 'var(--font-mono), ui-monospace, SFMono-Regular, monospace',

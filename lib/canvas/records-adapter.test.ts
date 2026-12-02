@@ -418,3 +418,50 @@ test('toBoardRecordRow maps exact tldraw record into Supabase board_records sche
   assert.equal(row.parent_id, 'shape:frame1');
   assert.deepEqual(row.data, snap.store['shape:geo1']);
 });
+
+test('parseTldrawClipboardPayload decodes real tldraw v3 workflow payload (64 shapes + 10 assets + crops + links)', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const {
+    parseTldrawClipboardPayload,
+    preparePastedRecords,
+    serializeToTldrawClipboard,
+  } = await import('./tldraw-clipboard');
+
+  const raw = fs.readFileSync(
+    path.join(process.cwd(), 'public/assets/aistudio/tldraw-workflow_12aac24e.md'),
+    'utf8'
+  );
+  const parsed = parseTldrawClipboardPayload(raw);
+  assert.ok(parsed, 'should parse real tldraw v3 clipboard file');
+  assert.equal(parsed.shapes.length, 64);
+  assert.equal(parsed.assets.length, 10);
+
+  // Verify preparation into an empty page preserves exact positions, crops, links, and valid indices
+  const baseSnap = makeRealisticTldrawSnapshot();
+  const prepared = preparePastedRecords(parsed, baseSnap.store, 'page:page1', {
+    preserveOrigin: true,
+  });
+  assert.equal(prepared.pastedShapeCount, 64);
+  assert.equal(prepared.newRootIds.length, 64);
+
+  const pastedImagesWithCrop = prepared.recordsToInsert.filter(
+    (r) =>
+      r.typeName === 'shape' &&
+      (r as { type?: string; props?: { crop?: unknown } }).type === 'image' &&
+      Boolean((r as { props?: { crop?: unknown } }).props?.crop)
+  );
+  assert.ok(pastedImagesWithCrop.length > 0, 'cropped images must retain props.crop');
+
+  // Verify HTML <div data-tldraw="..."> round-trip (real tldraw.com browser clipboard format)
+  const serialized = serializeToTldrawClipboard(
+    parsed.shapes,
+    parsed.bindings,
+    parsed.assets,
+    DEFAULT_TLDRAW_SCHEMA
+  );
+  const reparsedFromHtml = parseTldrawClipboardPayload(serialized.html);
+  assert.ok(reparsedFromHtml);
+  assert.equal(reparsedFromHtml.shapes.length, 64);
+  assert.equal(reparsedFromHtml.assets.length, 10);
+});

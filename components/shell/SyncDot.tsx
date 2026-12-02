@@ -3,6 +3,7 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useUiStore } from '@/lib/store/ui';
 import { ease, t } from '@/lib/motion';
+import { syncAllFromCloud } from '@/lib/sync/cloud-sync';
 
 interface SyncDotProps {
   mode?: 'global' | 'agenda';
@@ -12,6 +13,7 @@ export function SyncDot({ mode = 'global' }: SyncDotProps) {
   const syncStatus = useUiStore((s) => s.syncStatus);
   const canvasSaveState = useUiStore((s) => s.canvasSaveState);
   const view = useUiStore((s) => s.view);
+  const previewMode = useUiStore((s) => s.previewMode);
   const reduced = useReducedMotion();
 
   const isAgendaMode = mode === 'agenda' || view === 'agenda';
@@ -31,14 +33,19 @@ export function SyncDot({ mode = 'global' }: SyncDotProps) {
         : null;
 
   const ariaStatus = isOffline
-    ? 'offline — changes are kept and sent later'
+    ? 'offline — changes are kept locally and sent later'
     : isPending
-      ? 'saving changes'
-      : 'synced';
+      ? 'syncing changes'
+      : 'cached locally — click to sync with cloud';
 
   return (
-    <div
-      className="flex items-center gap-2 select-none"
+    <button
+      type="button"
+      onClick={() => {
+        if (!previewMode) void syncAllFromCloud({ fresh: true, silent: false });
+      }}
+      title={ariaStatus}
+      className="flex cursor-pointer items-center gap-2 rounded-full px-1.5 py-1 select-none transition-opacity duration-140 hover:opacity-100"
       role="status"
       aria-label={ariaStatus}
     >
@@ -64,6 +71,6 @@ export function SyncDot({ mode = 'global' }: SyncDotProps) {
             : 'bg-[var(--text-3)]'
         }`}
       />
-    </div>
+    </button>
   );
 }

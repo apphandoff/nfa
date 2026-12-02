@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AgendaView } from '@/components/agenda/AgendaView';
 import { CapturePanel } from '@/components/capture/CapturePanel';
 import { CapturePill } from '@/components/capture/CapturePill';
@@ -16,6 +16,13 @@ import { useSettingsStore } from '@/lib/store/settings';
 import { useTasksStore } from '@/lib/store/tasks';
 import { useUiStore } from '@/lib/store/ui';
 import { IDB_KEYS, idbGet } from '@/lib/sync/idb';
+import {
+  markLocalCacheSynced,
+  readLocalCanvases,
+  readLocalSettings,
+  readLocalTasks,
+} from '@/lib/sync/local-cache';
+import { syncAllFromCloud } from '@/lib/sync/cloud-sync';
 import { writeQueue } from '@/lib/sync/queue';
 import type { CanvasMeta, InitialBootData, Task, ViewMode } from '@/lib/types';
 
@@ -24,22 +31,27 @@ interface ShellProps {
 }
 
 export function Shell({ initial }: ShellProps) {
-  // Synchronous one-time store hydration via lazy useState initializer
+  // Synchronous one-time store hydration with SSR-identical props (no localStorage during SSR/hydration)
   useState(() => {
+    const isLocalBoot = Boolean(initial.bootFromLocalCache) && !initial.previewMode;
     const initialView: ViewMode = initial.settings.lastView ?? 'tasks';
-    useTasksStore.getState().hydrate(initial.tasks);
+    useTasksStore.getState().hydrate(initial.tasks, { persist: !isLocalBoot });
     useCanvasesStore
       .getState()
-      .hydrate(initial.canvases, initial.settings.lastCanvasId);
+      .hydrate(initial.canvases, initial.settings.lastCanvasId, {
+        persist: !isLocalBoot,
+      });
     useSettingsStore.getState().hydrate(initial.settings, initial.userId);
     useUiStore.getState().initUi({
       view: initialView,
       userId: initial.userId,
       previewMode: initial.previewMode,
-      hasBootedFromCache: false,
+      hasBootedFromCache: isLocalBoot,
     });
     return true;
   });
+
+  const initialSettingsRef = useRef(initial.settings);
 
   useGlobalHotkeys();
 
@@ -47,7 +59,7 @@ export function Shell({ initial }: ShellProps) {
   const toast = useUiStore((s) => s.toast);
   const dismissToast = useUiStore((s) => s.dismissToast);
 
-  // Boot URL sync, write queue setup, online/offline, tab visibility, system theme, and realtime tasks
+  // Boot URL sync, write queue setup, online/offline, tab visibility, system theme, and local cache fallback
   useEffect(() => {
     // Honor URL query (?v=agenda&c=<canvasId>) without reloading
     const params = new URLSearchParams(window.location.search);
@@ -115,25 +127,59 @@ export function Shell({ initial }: ShellProps) {
     const onSchemeChange = () => useSettingsStore.getState().syncSystemTheme();
     mq.addEventListener('change', onSchemeChange);
 
-    // Hydrate from IndexedDB if server booted empty (e.g. offline or before SQL migration is run)
     if (!initial.previewMode) {
-      void (async () => {
-        if (initial.tasks.length === 0) {
-          const cachedTasks = await idbGet<Task[]>(IDB_KEYS.tasks);
-          if (cachedTasks && cachedTasks.length > 0 && useTasksStore.getState().tasks.length === 0) {
-            useTasksStore.getState().hydrate(cachedTasks);
-          }
+      if (!initial.bootFromLocalCache) {
+        // Fresh SSR boot from Supabase -> mark cache cookie ready so reloads do ZERO Supabase reads
+        markLocalCacheSynced();
+      } else {
+        // Zero-egress local cache boot: fill from localStorage (sync) -> IndexedDB -> /api/bootstrap ONLY if completely empty
+        const localSettings = readLocalSettings();
+        if (localSettings) {
+          useSettingsStore
+            .getState()
+            .hydrate(
+              { ...localSettings, ...initialSettingsRef.current },
+              initial.userId
+            );
         }
-        const cachedCanvases = await idbGet<CanvasMeta[]>(IDB_KEYS.canvases);
-        if (
-          cachedCanvases &&
-          cachedCanvases.length > initial.canvases.length
-        ) {
+        const localTasks = readLocalTasks();
+        if (localTasks) {
+          useTasksStore.getState().hydrate(localTasks);
+        }
+        const localCanvases = readLocalCanvases();
+        if (localCanvases) {
           useCanvasesStore
             .getState()
-            .hydrate(cachedCanvases, initial.settings.lastCanvasId);
+            .hydrate(localCanvases, initial.settings.lastCanvasId);
         }
-      })();
+
+        void (async () => {
+          let hasCanvases = useCanvasesStore.getState().canvases.length > 0;
+          let hasTasks = useTasksStore.getState().tasks.length > 0;
+
+          if (!hasTasks) {
+            const idbTasks = await idbGet<Task[]>(IDB_KEYS.tasks);
+            if (idbTasks && idbTasks.length > 0) {
+              useTasksStore.getState().hydrate(idbTasks);
+              hasTasks = true;
+            }
+          }
+          if (!hasCanvases) {
+            const idbCanvases = await idbGet<CanvasMeta[]>(IDB_KEYS.canvases);
+            if (idbCanvases && idbCanvases.length > 0) {
+              useCanvasesStore
+                .getState()
+                .hydrate(idbCanvases, initial.settings.lastCanvasId);
+              hasCanvases = true;
+            }
+          }
+
+          // Only hit Supabase if browser storage was wiped while keeping cookies
+          if (!hasCanvases) {
+            await syncAllFromCloud({ fresh: false, silent: true });
+          }
+        })();
+      }
     }
 
     return () => {
@@ -142,7 +188,12 @@ export function Shell({ initial }: ShellProps) {
       document.removeEventListener('visibilitychange', onVisibility);
       mq.removeEventListener('change', onSchemeChange);
     };
-  }, [initial.canvases.length, initial.previewMode, initial.settings.lastCanvasId, initial.tasks.length, initial.userId]);
+  }, [
+    initial.bootFromLocalCache,
+    initial.previewMode,
+    initial.settings.lastCanvasId,
+    initial.userId,
+  ]);
 
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden">

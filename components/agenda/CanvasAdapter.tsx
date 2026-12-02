@@ -32,8 +32,8 @@ import { useUiStore } from '@/lib/store/ui';
 import { writeQueue } from '@/lib/sync/queue';
 
 const CAMERA_KEY_PREFIX = 'nfa-camera:';
-const IDB_DEBOUNCE_MS = 300;
-const SUPABASE_DEBOUNCE_MS = 1000;
+const IDB_DEBOUNCE_MS = 250;
+const SUPABASE_DEBOUNCE_MS = 4000;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 function readSavedCamera(canvasId: string): CameraState | undefined {
@@ -93,7 +93,6 @@ export default function CanvasAdapter() {
   const activeCanvasId = useCanvasesStore((s) => s.activeCanvasId);
   const prefetchSnapshot = useCanvasesStore((s) => s.prefetchSnapshot);
   const saveSnapshotLocal = useCanvasesStore((s) => s.saveSnapshotLocal);
-  const checkRemoteUpdateOnFocus = useCanvasesStore((s) => s.checkRemoteUpdateOnFocus);
   const view = useUiStore((s) => s.view);
   const previewMode = useUiStore((s) => s.previewMode);
   const showToast = useUiStore((s) => s.showToast);
@@ -226,7 +225,7 @@ export default function CanvasAdapter() {
     }
   }, [view, flushPendingChanges]);
 
-  // Flush on tab hide / unload; check remote freshness on focus
+  // Flush on tab hide / unload (zero automatic focus pulls — use manual Sync for cross-device refresh)
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
@@ -236,30 +235,14 @@ export default function CanvasAdapter() {
     const onBeforeUnload = () => {
       flushPendingChanges();
     };
-    const onFocus = () => {
-      const canvasId = loadedCanvasIdRef.current;
-      if (!canvasId || dirtyRef.current) return;
-      void checkRemoteUpdateOnFocus(canvasId).then((changed) => {
-        if (!changed || dirtyRef.current) return;
-        const fresh = useCanvasesStore.getState().snapshots[canvasId];
-        if (fresh?.document) {
-          useCanvasStore
-            .getState()
-            .loadBoard(canvasId, fresh.document, useCanvasStore.getState().camera);
-          lastSyncedRecordsRef.current = useCanvasStore.getState().records;
-        }
-      });
-    };
 
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('beforeunload', onBeforeUnload);
-    window.addEventListener('focus', onFocus);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('beforeunload', onBeforeUnload);
-      window.removeEventListener('focus', onFocus);
     };
-  }, [flushPendingChanges, checkRemoteUpdateOnFocus]);
+  }, [flushPendingChanges]);
 
   // Upload image asset to Supabase Storage (`board-assets`) via PIN-authenticated API
   const handleUploadImageFile = useCallback(

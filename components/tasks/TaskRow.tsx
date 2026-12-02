@@ -326,9 +326,9 @@ export function TaskRow({
           )}
         </div>
 
-        {/* Desktop hover actions: mode toggles (working/thinking) + edit + delete */}
+        {/* Desktop hover actions: mode toggles (working/thinking) + edit + delete (floated on hover so title gets full width) */}
         {!isDone && !isEditing && (
-          <div className="mr-0.5 hidden items-center gap-0.5 opacity-0 transition-all duration-140 translate-x-1 group-hover:translate-x-0 group-hover:opacity-100 focus-within:translate-x-0 focus-within:opacity-100 sm:flex">
+          <div className="pointer-events-none absolute right-12 top-1/2 hidden -translate-y-1/2 translate-x-1 items-center gap-0.5 rounded-full bg-[var(--row-hover)] pl-3 pr-1 py-0.5 opacity-0 transition-all duration-140 group-hover:pointer-events-auto group-hover:translate-x-0 group-hover:opacity-100 focus-within:pointer-events-auto focus-within:translate-x-0 focus-within:opacity-100 sm:flex">
             <button
               type="button"
               aria-pressed={task.mode === 'working'}

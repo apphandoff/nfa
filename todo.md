@@ -180,3 +180,16 @@ NEXT FIRST ACTION: Complete — ready for user to apply `supabase/migrations/000
   - ~~Ran Round 1 & Round 2 Playwright verification across `/login` PIN flow, Tasks view (`r6-tasks-space.png`), and Agenda custom canvas (`r13-agenda-space.png`, `r13-agenda-paper.png`, `r13-mobile-agenda.png`); fixed paper theme transition repaint, spec glass tokens, note/text immediate edit order + Enter-to-edit, Hero loader contrast, and agenda compositing performance (`isolation: isolate`, paused hidden loaders/clouds, no nested backdrop-filter).~~
   - ~~Re-verified 4-shape canvas creation (`devagents` rect, `handoff` note, bound dashed arrow, green draw stroke), Ctrl+Z/Ctrl+Shift+Z undo/redo, instant paper theme switch, zero mobile overflow (390×844), and zero console errors/warnings.~~
 
+## STAGE 14 — PIXEL-PERFECT TLDRAW PASTE, ZERO-EGRESS CACHE, RESIZABLE TASKS & README
+NEXT FIRST ACTION: Complete — ready to commit & push.
+
+- ✅ ~~37. Build pixel-perfect real tldraw clipboard import (`lib/canvas/tldraw-clipboard.ts`, `CanvasRenderer.tsx`, `lib/canvas/store.ts`, `lib/canvas/geometry.ts`, `Shantell Sans` draw font) supporting v3 `lz-string` compressed payloads, ProseMirror `richText` links/code marks, scaled text blocks, cropped images, and safe-inset `zoomToFit`.~~
+  - ~~Verified unit test decodes all 64 shapes + 10 assets + image crops + richText links from `tldraw-workflow_12aac24e.md`, and verified live paste in Playwright matches the ground-truth tldraw screenshot pixel-for-pixel in both `paper` and `space` themes.~~
+- ✅ ~~38. Implement aggressive zero-egress caching (`lib/sync/local-cache.ts`, `lib/supabase/server-cache.ts`, `/api/bootstrap`, `/api/boards/[id]/records`, `/api/boards/[id]/assets`, `lib/sync/cloud-sync.ts`, cookie-driven SSR cache bypass, cache-first IndexedDB snapshots, and manual `sync cloud`).~~
+  - ~~Verified in Playwright that authenticated reloads set `nfa_cache_ready=1` and trigger `0` `/api/*` network calls (zero Supabase egress) with zero React hydration mismatches or console errors.~~
+- ✅ ~~39. Make the Tasks window resizable (`Window.tsx` symmetric left/right drag handles + `SettingsMenu.tsx` `640`/`wide`/`full` presets persisted in cookie + localStorage + settings, and floated `TaskRow.tsx` hover actions so idle titles use full row width).~~
+  - ~~Verified in Playwright (`880px` preset and `960px` live edge-drag resize) with zero title truncation.~~
+- ✅ ~~40. Capture clean production-grade screenshots into `public/assets/repo/*.png` and write a stylized, casual README in `/README.md` without modifying any existing SQL migration files.~~
+  - ~~Saved 5 retina screenshots (`tasks-space.png`, `tasks-paper.png`, `agenda-workflow-paper.png`, `agenda-workflow-space.png`, `login-pin.png`) and wrote `/README.md`.~~
+
+

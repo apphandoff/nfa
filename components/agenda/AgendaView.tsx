@@ -19,10 +19,19 @@ const CanvasAdapter = dynamic(loadCanvasAdapter, {
 export function AgendaView() {
   const view = useUiStore((s) => s.view);
   const sidebarCollapsed = useSettingsStore((s) => s.settings.sidebarCollapsed);
-  const [idleReady, setIdleReady] = useState(false);
-  const shouldMountEditor = view === 'agenda' || idleReady;
+  const [hasOpenedAgenda, setHasOpenedAgenda] = useState(view === 'agenda');
+  const shouldMountEditor = view === 'agenda' || hasOpenedAgenda;
 
-  // Spec A4-6: prefetch tldraw chunk on requestIdleCallback after first paint
+  useEffect(() => {
+    if (hasOpenedAgenda) return;
+    return useUiStore.subscribe((state) => {
+      if (state.view === 'agenda') {
+        setHasOpenedAgenda(true);
+      }
+    });
+  }, [hasOpenedAgenda]);
+
+  // Prefetch the canvas JS chunk on idle without firing board API egress while on Tasks
   useEffect(() => {
     if (shouldMountEditor) return;
 
@@ -35,7 +44,6 @@ export function AgendaView() {
       const id = win.requestIdleCallback(
         () => {
           void loadCanvasAdapter();
-          setIdleReady(true);
         },
         { timeout: 1500 }
       );
@@ -44,7 +52,6 @@ export function AgendaView() {
 
     const timer = window.setTimeout(() => {
       void loadCanvasAdapter();
-      setIdleReady(true);
     }, 600);
     return () => window.clearTimeout(timer);
   }, [shouldMountEditor]);

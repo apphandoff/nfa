@@ -1,7 +1,12 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { isAuthenticatedRequest, verifySameOrigin } from '@/lib/auth/pin';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { DEFAULT_USER_SETTINGS, type UserSettingsData } from '@/lib/types';
+import { invalidateBootCache } from '@/lib/supabase/server-cache';
+import {
+  clampTasksWidth,
+  DEFAULT_USER_SETTINGS,
+  type UserSettingsData,
+} from '@/lib/types';
 
 function isMissingRelation(err: { code?: string } | null): boolean {
   if (!err) return false;
@@ -28,10 +33,12 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ settings: DEFAULT_USER_SETTINGS, localOnly: true });
   }
 
+  const remote = (data?.data as Partial<UserSettingsData> | null) ?? {};
   return NextResponse.json({
     settings: {
       ...DEFAULT_USER_SETTINGS,
-      ...((data?.data as Partial<UserSettingsData> | null) ?? {}),
+      ...remote,
+      tasksWidth: clampTasksWidth(remote.tasksWidth ?? DEFAULT_USER_SETTINGS.tasksWidth),
     },
   });
 }
@@ -67,12 +74,14 @@ export async function PUT(req: NextRequest) {
   const lastCanvasId =
     typeof body.lastCanvasId === 'string' ? body.lastCanvasId : null;
   const sidebarCollapsed = Boolean(body.sidebarCollapsed);
+  const tasksWidth = clampTasksWidth(body.tasksWidth);
 
   const payload: UserSettingsData = {
     theme,
     lastView,
     lastCanvasId,
     sidebarCollapsed,
+    tasksWidth,
   };
 
   const { error } = await supabase.from('personal_settings').upsert({
@@ -87,5 +96,6 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ error: 'failed to save settings' }, { status: 500 });
   }
 
+  invalidateBootCache();
   return NextResponse.json({ ok: true });
 }

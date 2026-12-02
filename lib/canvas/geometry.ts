@@ -205,27 +205,30 @@ export function getDescendantShapeIds(
  */
 export function estimateTextBounds(shape: TLTextShape): { w: number; h: number } {
   const text = readShapeText(shape.props as Record<string, unknown>);
-  const fontSize = (FONT_SIZE_BY_SIZE[shape.props.size] ?? 22) * (shape.props.scale || 1);
-  const lineHeight = fontSize * 1.35;
-  const charWidth = fontSize * 0.56;
+  const scale = shape.props.scale || 1;
+  const unscaledFontSize = FONT_SIZE_BY_SIZE[shape.props.size] ?? 24;
+  const lineHeight = unscaledFontSize * 1.35;
+  const charWidth = unscaledFontSize * 0.56;
 
   if (shape.props.autoSize) {
     const lines = (text || ' ').split('\n');
     const maxLen = Math.max(1, ...lines.map((l) => l.length));
-    const w = Math.max(32, Math.ceil(maxLen * charWidth + 16));
-    const h = Math.max(lineHeight + 8, Math.ceil(lines.length * lineHeight + 8));
-    return { w, h };
+    const estW = Math.max(16, Math.ceil(maxLen * charWidth + 8));
+    // In tldraw, props.w is the unscaled measured width; keep it when provided
+    const unscaledW = shape.props.w && shape.props.w > 0 ? shape.props.w : estW;
+    const unscaledH = Math.max(lineHeight, Math.ceil(lines.length * lineHeight));
+    return { w: unscaledW * scale, h: unscaledH * scale };
   }
 
-  const fixedW = Math.max(40, shape.props.w || 180);
-  const charsPerLine = Math.max(1, Math.floor((fixedW - 12) / charWidth));
+  const fixedUnscaledW = Math.max(40, shape.props.w || 180);
+  const charsPerLine = Math.max(1, Math.floor((fixedUnscaledW - 8) / charWidth));
   const rawLines = (text || ' ').split('\n');
   let totalLines = 0;
   for (const line of rawLines) {
-    totalLines += Math.max(1, Math.ceil(line.length / charsPerLine));
+    totalLines += Math.max(1, Math.ceil(Math.max(1, line.length) / charsPerLine));
   }
-  const h = Math.max(lineHeight + 8, Math.ceil(totalLines * lineHeight + 8));
-  return { w: fixedW, h };
+  const unscaledH = Math.max(lineHeight, Math.ceil(totalLines * lineHeight));
+  return { w: fixedUnscaledW * scale, h: unscaledH * scale };
 }
 
 export function getSortedLinePoints(pointsMap: Record<string, TLLinePoint>): TLLinePoint[] {
@@ -805,7 +808,7 @@ export function buildDrawPath(segments: TLDrawSegment[], isClosed = false): stri
 export function getGeoPath(geo: TLGeoVariant, w: number, h: number): string {
   const W = Math.max(1, w);
   const H = Math.max(1, h);
-  const r = Math.min(8, W / 5, H / 5);
+  const r = Math.min(2, W / 8, H / 8);
 
   const regularPolygon = (sides: number, offsetAngle = -Math.PI / 2): string => {
     const cx = W / 2;

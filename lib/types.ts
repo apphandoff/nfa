@@ -38,11 +38,23 @@ export type ThemePref = 'auto' | 'space' | 'paper';
 export type ResolvedTheme = 'space' | 'paper';
 export type ViewMode = 'tasks' | 'agenda';
 
+export const MIN_TASKS_WIDTH = 520;
+export const DEFAULT_TASKS_WIDTH = 640;
+export const MAX_TASKS_WIDTH = 1240;
+
+export function clampTasksWidth(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_TASKS_WIDTH;
+  }
+  return Math.round(Math.max(MIN_TASKS_WIDTH, Math.min(MAX_TASKS_WIDTH, value)));
+}
+
 export interface UserSettingsData {
   theme: ThemePref;
   lastView: ViewMode;
   lastCanvasId: string | null;
   sidebarCollapsed: boolean;
+  tasksWidth: number;
 }
 
 export const DEFAULT_USER_SETTINGS: UserSettingsData = {
@@ -50,6 +62,7 @@ export const DEFAULT_USER_SETTINGS: UserSettingsData = {
   lastView: 'tasks',
   lastCanvasId: null,
   sidebarCollapsed: false,
+  tasksWidth: DEFAULT_TASKS_WIDTH,
 };
 
 export interface InitialBootData {
@@ -58,4 +71,6 @@ export interface InitialBootData {
   canvases: CanvasMeta[];
   settings: UserSettingsData;
   previewMode?: 'empty' | 'seeded';
+  /** True when SSR skipped Supabase queries because client already holds fresh local cache */
+  bootFromLocalCache?: boolean;
 }

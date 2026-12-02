@@ -2,8 +2,10 @@
 
 import { create } from 'zustand';
 import { IDB_KEYS, idbSet } from '@/lib/sync/idb';
+import { writeLocalSettings } from '@/lib/sync/local-cache';
 import { writeQueue } from '@/lib/sync/queue';
 import {
+  clampTasksWidth,
   DEFAULT_USER_SETTINGS,
   type ResolvedTheme,
   type ThemePref,
@@ -59,6 +61,11 @@ function applyThemeToDom(pref: ThemePref, animate: boolean): ResolvedTheme {
   return resolved;
 }
 
+function persistSettingsLocally(next: UserSettingsData, userId?: string) {
+  writeLocalSettings(next);
+  void idbSet(IDB_KEYS.settings, userId ? { userId, data: next } : { data: next });
+}
+
 interface SettingsStore {
   settings: UserSettingsData;
   resolvedTheme: ResolvedTheme;
@@ -68,6 +75,7 @@ interface SettingsStore {
   setLastView: (view: ViewMode) => void;
   setLastCanvasId: (id: string | null) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
+  setTasksWidth: (width: number, persistRemote?: boolean) => void;
   syncSystemTheme: () => void;
 }
 
@@ -79,17 +87,18 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     const merged: UserSettingsData = {
       ...DEFAULT_USER_SETTINGS,
       ...data,
+      tasksWidth: clampTasksWidth(data.tasksWidth ?? DEFAULT_USER_SETTINGS.tasksWidth),
     };
     const resolved = applyThemeToDom(merged.theme, false);
     set({ settings: merged, resolvedTheme: resolved });
-    void idbSet(IDB_KEYS.settings, { userId, data: merged });
+    persistSettingsLocally(merged, userId);
   },
 
   setTheme: (theme) => {
     const next: UserSettingsData = { ...get().settings, theme };
     const resolved = applyThemeToDom(theme, true);
     set({ settings: next, resolvedTheme: resolved });
-    void idbSet(IDB_KEYS.settings, { data: next });
+    persistSettingsLocally(next);
     writeQueue.enqueue({
       opId: crypto.randomUUID(),
       table: 'user_settings',
@@ -105,7 +114,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     if (prev.lastView === lastView) return;
     const next: UserSettingsData = { ...prev, lastView };
     set({ settings: next });
-    void idbSet(IDB_KEYS.settings, { data: next });
+    persistSettingsLocally(next);
     writeQueue.enqueue({
       opId: crypto.randomUUID(),
       table: 'user_settings',
@@ -121,7 +130,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     if (prev.lastCanvasId === lastCanvasId) return;
     const next: UserSettingsData = { ...prev, lastCanvasId };
     set({ settings: next });
-    void idbSet(IDB_KEYS.settings, { data: next });
+    persistSettingsLocally(next);
     writeQueue.enqueue({
       opId: crypto.randomUUID(),
       table: 'user_settings',
@@ -137,7 +146,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     if (prev.sidebarCollapsed === sidebarCollapsed) return;
     const next: UserSettingsData = { ...prev, sidebarCollapsed };
     set({ settings: next });
-    void idbSet(IDB_KEYS.settings, { data: next });
+    persistSettingsLocally(next);
     writeQueue.enqueue({
       opId: crypto.randomUUID(),
       table: 'user_settings',
@@ -146,6 +155,25 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       payload: next,
       createdAt: Date.now(),
     });
+  },
+
+  setTasksWidth: (rawWidth, persistRemote = true) => {
+    const tasksWidth = clampTasksWidth(rawWidth);
+    const prev = get().settings;
+    if (prev.tasksWidth === tasksWidth && !persistRemote) return;
+    const next: UserSettingsData = { ...prev, tasksWidth };
+    set({ settings: next });
+    persistSettingsLocally(next);
+    if (persistRemote) {
+      writeQueue.enqueue({
+        opId: crypto.randomUUID(),
+        table: 'user_settings',
+        kind: 'upsert',
+        rowId: 'settings',
+        payload: next,
+        createdAt: Date.now(),
+      });
+    }
   },
 
   syncSystemTheme: () => {

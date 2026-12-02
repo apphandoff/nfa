@@ -10,6 +10,7 @@ import {
 } from '@/lib/position';
 import { useUiStore } from '@/lib/store/ui';
 import { IDB_KEYS, idbSet } from '@/lib/sync/idb';
+import { writeLocalTasks } from '@/lib/sync/local-cache';
 import { writeQueue } from '@/lib/sync/queue';
 import { cycleStatus, sortByPositionAsc } from '@/lib/tasks-logic';
 import type { Task, TaskMode, TaskStatus } from '@/lib/types';
@@ -33,7 +34,7 @@ interface TasksStore {
   redoStack: HistoryEntry[];
   lastCompletedAt: number;
 
-  hydrate: (tasks: Task[]) => void;
+  hydrate: (tasks: Task[], options?: { persist?: boolean }) => void;
   addTask: (title: string, status: TaskStatus, atTop?: boolean) => Task | null;
   completeTask: (id: string) => void;
   uncompleteTask: (id: string) => void;
@@ -63,6 +64,7 @@ interface TasksStore {
 const pendingDeletes = new Map<string, PendingDelete>();
 
 function persistTasksCache(tasks: Task[]) {
+  writeLocalTasks(tasks);
   void idbSet(IDB_KEYS.tasks, tasks);
 }
 
@@ -84,12 +86,14 @@ export const useTasksStore = create<TasksStore>((set, get) => ({
   redoStack: [],
   lastCompletedAt: 0,
 
-  hydrate: (tasks) => {
+  hydrate: (tasks, options) => {
     set({
       tasks,
       hasMoreRemoteDone: tasks.filter((t) => t.completed_at !== null).length >= 30,
     });
-    persistTasksCache(tasks);
+    if (options?.persist !== false) {
+      persistTasksCache(tasks);
+    }
   },
 
   addTask: (rawTitle, status, atTop = false) => {

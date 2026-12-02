@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from 'next';
-import { Cormorant_Upright, Geist_Mono, Maven_Pro } from 'next/font/google';
+import { Cormorant_Upright, Geist_Mono, Maven_Pro, Shantell_Sans } from 'next/font/google';
 import './globals.css';
 
 const cormorantUpright = Cormorant_Upright({
@@ -24,6 +24,14 @@ const geistMono = Geist_Mono({
   variable: '--font-geist-mono',
   display: 'swap',
   preload: true,
+});
+
+const shantellSans = Shantell_Sans({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-shantell',
+  display: 'swap',
+  preload: false,
 });
 
 export const viewport: Viewport = {
@@ -61,7 +69,7 @@ export default function RootLayout({
       lang="en"
       data-theme="space"
       suppressHydrationWarning
-      className={`${cormorantUpright.variable} ${mavenPro.variable} ${geistMono.variable}`}
+      className={`${cormorantUpright.variable} ${mavenPro.variable} ${geistMono.variable} ${shantellSans.variable}`}
     >
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />

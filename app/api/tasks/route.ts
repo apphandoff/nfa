@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { isAuthenticatedRequest, verifySameOrigin } from '@/lib/auth/pin';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { invalidateBootCache } from '@/lib/supabase/server-cache';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -157,6 +158,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'failed to create task' }, { status: 500 });
   }
 
+  invalidateBootCache();
   return NextResponse.json({ ok: true });
 }
 
@@ -208,6 +210,7 @@ export async function PATCH(req: NextRequest) {
     if (failed) {
       return NextResponse.json({ error: 'failed to reorder tasks' }, { status: 500 });
     }
+    invalidateBootCache();
     return NextResponse.json({ ok: true });
   }
 
@@ -270,6 +273,7 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ error: 'failed to update task' }, { status: 500 });
   }
 
+  invalidateBootCache();
   return NextResponse.json({ ok: true });
 }
 
@@ -299,5 +303,6 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: 'failed to delete task' }, { status: 500 });
   }
 
+  invalidateBootCache();
   return NextResponse.json({ ok: true });
 }

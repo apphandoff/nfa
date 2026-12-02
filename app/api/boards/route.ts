@@ -8,6 +8,7 @@ import {
 } from '@/lib/canvas/records-adapter';
 import { DEFAULT_TLDRAW_SCHEMA } from '@/lib/canvas/tldraw-types';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { invalidateBoardCache, invalidateBootCache } from '@/lib/supabase/server-cache';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -104,6 +105,7 @@ export async function POST(req: NextRequest) {
       .upsert(rows, { onConflict: 'board_id,record_id' });
   }
 
+  invalidateBootCache();
   return NextResponse.json({ ok: true });
 }
 
@@ -149,6 +151,7 @@ export async function PATCH(req: NextRequest) {
     if (failed) {
       return NextResponse.json({ error: 'failed to reorder boards' }, { status: 500 });
     }
+    invalidateBootCache();
     return NextResponse.json({ ok: true });
   }
 
@@ -183,6 +186,7 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ error: 'failed to update board' }, { status: 500 });
   }
 
+  invalidateBootCache();
   return NextResponse.json({ ok: true });
 }
 
@@ -212,5 +216,7 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: 'failed to delete board' }, { status: 500 });
   }
 
+  invalidateBootCache();
+  invalidateBoardCache(id);
   return NextResponse.json({ ok: true });
 }

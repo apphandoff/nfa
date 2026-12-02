@@ -28,6 +28,11 @@ import {
   type RecordDiff,
 } from '@/lib/canvas/records-adapter';
 import {
+  preparePastedRecords,
+  serializeToTldrawClipboard,
+  type ParsedTldrawClipboard,
+} from '@/lib/canvas/tldraw-clipboard';
+import {
   DEFAULT_TLDRAW_SCHEMA,
   type TLAlignStyle,
   type TLArrowheadStyle,
@@ -208,6 +213,10 @@ interface CanvasEditorStore {
   duplicateSelected: () => void;
   copySelected: () => void;
   pasteClipboard: () => void;
+  pasteTldrawClipboard: (
+    parsed: ParsedTldrawClipboard,
+    options?: { targetCenter?: TLVec; viewport?: { w: number; h: number } }
+  ) => number;
   selectAll: () => void;
   groupSelected: () => void;
   ungroupSelected: () => void;
@@ -316,18 +325,29 @@ export const useCanvasStore = create<CanvasEditorStore>((set, get) => ({
     }
     const union = getUnionBounds(shapes.map((s) => getShapeWorldBounds(s, records)));
     if (!union) return;
-    const pad = 110;
-    const availW = Math.max(200, viewportW - pad * 2);
-    const availH = Math.max(200, viewportH - pad * 2);
+    const isDesktop = viewportW >= 1024;
+    const sidebarEl =
+      typeof document !== 'undefined'
+        ? document.querySelector('[data-testid="canvas-sidebar"]')
+        : null;
+    const sidebarW = sidebarEl ? sidebarEl.getBoundingClientRect().width : 0;
+    const padLeft = isDesktop ? Math.max(96, sidebarW + 32) : 64;
+    const padRight = isDesktop ? 244 : 64;
+    const padTop = 64;
+    const padBottom = 112;
+    const availW = Math.max(240, viewportW - padLeft - padRight);
+    const availH = Math.max(200, viewportH - padTop - padBottom);
     const z = clampZoom(
       Math.min(1.25, availW / Math.max(1, union.w), availH / Math.max(1, union.h))
     );
     const cx = union.x + union.w / 2;
     const cy = union.y + union.h / 2;
+    const safeCenterX = padLeft + availW / 2;
+    const safeCenterY = padTop + availH / 2;
     set({
       camera: {
-        x: viewportW / (2 * z) - cx,
-        y: viewportH / (2 * z) - cy,
+        x: safeCenterX / z - cx,
+        y: safeCenterY / z - cy,
         z,
       },
     });
@@ -1072,23 +1092,68 @@ export const useCanvasStore = create<CanvasEditorStore>((set, get) => ({
   },
 
   copySelected: () => {
-    const { selectedIds, records } = get();
+    const { selectedIds, records, schema } = get();
     if (selectedIds.length === 0) return;
     const allIds = new Set(getDescendantShapeIds(selectedIds, records));
     const copied: TLRecord[] = [];
+    const shapes: TLShapeRecord[] = [];
+    const bindings: TLBindingRecord[] = [];
+    const assetIds = new Set<string>();
+
     for (const id of allIds) {
       const rec = records[id];
-      if (rec) copied.push(JSON.parse(JSON.stringify(rec)) as TLRecord);
+      if (!rec) continue;
+      const cloned = JSON.parse(JSON.stringify(rec)) as TLRecord;
+      copied.push(cloned);
+      if (cloned.typeName === 'shape') {
+        shapes.push(cloned as TLShapeRecord);
+        const maybeAssetId = (cloned.props as Record<string, unknown>)?.assetId;
+        if (typeof maybeAssetId === 'string') assetIds.add(maybeAssetId);
+      }
     }
     for (const rec of Object.values(records)) {
       if (rec.typeName === 'binding') {
         const b = rec as TLBindingRecord;
         if (allIds.has(b.fromId) && allIds.has(b.toId)) {
-          copied.push(JSON.parse(JSON.stringify(b)) as TLRecord);
+          const cloned = JSON.parse(JSON.stringify(b)) as TLBindingRecord;
+          copied.push(cloned);
+          bindings.push(cloned);
         }
       }
     }
+
+    const assets: TLAssetRecord[] = [];
+    for (const aid of assetIds) {
+      const a = records[aid];
+      if (a && a.typeName === 'asset') {
+        assets.push(JSON.parse(JSON.stringify(a)) as TLAssetRecord);
+      }
+    }
+
     set({ clipboard: copied });
+
+    // Also mirror to system clipboard in real tldraw v3 format so cross-tab & tldraw.com paste works
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      try {
+        const { json, html } = serializeToTldrawClipboard(shapes, bindings, assets, schema);
+        if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+          void navigator.clipboard
+            .write([
+              new ClipboardItem({
+                'text/plain': new Blob([json], { type: 'text/plain' }),
+                'text/html': new Blob([html], { type: 'text/html' }),
+              }),
+            ])
+            .catch(() => {
+              void navigator.clipboard.writeText?.(json).catch(() => {});
+            });
+        } else {
+          void navigator.clipboard.writeText?.(json).catch(() => {});
+        }
+      } catch {
+        // ignore clipboard permission issues
+      }
+    }
   },
 
   pasteClipboard: () => {
@@ -1140,6 +1205,39 @@ export const useCanvasStore = create<CanvasEditorStore>((set, get) => ({
     if (newRootIds.length > 0) {
       set({ selectedIds: newRootIds });
     }
+  },
+
+  pasteTldrawClipboard: (parsed, options) => {
+    const { records, activePageId } = get();
+    const existingShapesOnPage = getPageShapesInOrder(records, activePageId);
+    const canvasWasEmpty = existingShapesOnPage.length === 0;
+
+    const prepared = preparePastedRecords(parsed, records, activePageId, {
+      targetCenter: canvasWasEmpty ? null : options?.targetCenter ?? null,
+      preserveOrigin: canvasWasEmpty,
+    });
+
+    if (prepared.recordsToInsert.length === 0) return 0;
+
+    get().mutateRecords(
+      (draft) => {
+        for (const rec of prepared.recordsToInsert) {
+          draft[rec.id] = rec;
+        }
+      },
+      { recordHistory: true }
+    );
+
+    if (prepared.newRootIds.length > 0) {
+      set({ selectedIds: prepared.newRootIds, tool: 'select', editingId: null });
+    }
+
+    // Auto zoom-to-fit when pasting onto an empty canvas or pasting a multi-shape workflow
+    if (options?.viewport && (canvasWasEmpty || prepared.pastedShapeCount >= 4)) {
+      get().zoomToFit(options.viewport.w, options.viewport.h);
+    }
+
+    return prepared.pastedShapeCount;
   },
 
   selectAll: () => {
