@@ -1,10 +1,9 @@
 import { NextResponse } from 'next/server';
 import {
   buildSessionCookieHeader,
-  constantTimeEqual,
   createPinSessionToken,
-  getExpectedPin,
   verifySameOrigin,
+  verifySubmittedPin,
 } from '@/lib/auth/pin';
 
 const RATE_WINDOW_MS = 5 * 60 * 1000;
@@ -45,8 +44,8 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'wrong pin' }, { status: 401 });
   }
 
-  const expected = getExpectedPin();
-  if (!constantTimeEqual(pin, expected)) {
+  const valid = await verifySubmittedPin(pin);
+  if (!valid) {
     const nextCount = record && record.resetAt > now ? record.count + 1 : 1;
     attempts.set(ip, {
       count: nextCount,

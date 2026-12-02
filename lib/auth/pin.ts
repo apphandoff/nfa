@@ -25,12 +25,25 @@ function getSigningSecret(): string {
   return globalForPin.__nfaFallbackSecret;
 }
 
-export function getExpectedPin(): string {
+const DEFAULT_PIN_SALT = 'nfa:personal-pin:v1:';
+const DEFAULT_PIN_DIGEST_HEX =
+  '974d31dc711e3f47a5b8265cfcdd24fe711c866d41f3d58ddf34bf984122406b';
+
+async function sha256Hex(message: string): Promise<string> {
+  const enc = new TextEncoder();
+  const digest = await crypto.subtle.digest('SHA-256', enc.encode(message));
+  return Array.from(new Uint8Array(digest), (b) =>
+    b.toString(16).padStart(2, '0')
+  ).join('');
+}
+
+export async function verifySubmittedPin(submitted: string): Promise<boolean> {
   const envPin = process.env.NFA_PIN?.trim();
   if (envPin && /^\d{4}$/.test(envPin)) {
-    return envPin;
+    return constantTimeEqual(submitted, envPin);
   }
-  return '7828';
+  const digest = await sha256Hex(`${DEFAULT_PIN_SALT}${submitted}`);
+  return constantTimeEqual(digest, DEFAULT_PIN_DIGEST_HEX);
 }
 
 export function constantTimeEqual(a: string, b: string): boolean {

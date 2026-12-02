@@ -89,7 +89,7 @@ set your env vars in `.env`:
 SUPABASE_PROJECT_URL=
 SUPABASE_PUBLISHABLE_KEY=
 SUPABASE_SECRET_KEY=
-NFA_PIN=7828
+NFA_PIN=your-4-digit-pin
 ```
 
 run the sql files in `supabase/migrations/` in order inside your supabase sql editor and you're good
