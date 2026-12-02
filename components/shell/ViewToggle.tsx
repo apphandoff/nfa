@@ -4,6 +4,7 @@ import { motion, useReducedMotion } from 'motion/react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { icons } from '@/lib/icons';
 import { pickTransition, spring } from '@/lib/motion';
+import { getCanvasSlug } from '@/lib/slug';
 import { useCanvasesStore } from '@/lib/store/canvases';
 import { useSettingsStore } from '@/lib/store/settings';
 import { useUiStore } from '@/lib/store/ui';
@@ -21,13 +22,17 @@ const SEGMENTS: ReadonlyArray<{
 export function ViewToggle() {
   const view = useUiStore((s) => s.view);
   const setView = useUiStore((s) => s.setView);
+  const canvases = useCanvasesStore((s) => s.canvases);
   const activeCanvasId = useCanvasesStore((s) => s.activeCanvasId);
   const setLastView = useSettingsStore((s) => s.setLastView);
   const reduced = useReducedMotion();
 
   function handleSelect(next: ViewMode) {
     if (next === view) return;
-    setView(next, activeCanvasId);
+    setView(
+      next,
+      next === 'agenda' ? getCanvasSlug(activeCanvasId, canvases) : null
+    );
     setLastView(next);
   }
 

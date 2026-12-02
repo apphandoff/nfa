@@ -13,19 +13,20 @@ import {
 
 interface WindowProps {
   tasksContent: React.ReactNode;
+  flowContent: React.ReactNode;
   agendaContent: React.ReactNode;
 }
 
 interface ViewportMetrics {
   width: number;
   isMobile: boolean;
-  isTablet: boolean;
+  isDesktopRail: boolean;
 }
 
 const DEFAULT_VIEWPORT: ViewportMetrics = {
   width: 1440,
   isMobile: false,
-  isTablet: false,
+  isDesktopRail: true,
 };
 
 function readViewportMetrics(): ViewportMetrics {
@@ -33,18 +34,23 @@ function readViewportMetrics(): ViewportMetrics {
   return {
     width,
     isMobile: width < 640,
-    isTablet: width >= 640 && width < 1024,
+    isDesktopRail: width >= 1024,
   };
 }
 
 /**
- * Spec B10-2 + personal adjustable width:
- * Single window that morphs via `clip-path: inset(...) round R` between tasks
- * (adjustable centered card, default 640px, draggable edges up to full width)
- * and agenda (full-bleed minus 16px margins).
+ * Single continuous window that morphs via `clip-path: inset(...) round R` across:
+ * - `todo` (/todo): centered resizable card (default 640px, draggable edges)
+ * - `flow` (/flow): wide agent-orchestration studio leaving breathing room for left ArcPicker
+ * - `agenda` (/agenda/[slug]): full-bleed whiteboard canvas
  */
-export function Window({ tasksContent, agendaContent }: WindowProps) {
+export function Window({
+  tasksContent,
+  flowContent,
+  agendaContent,
+}: WindowProps) {
   const view = useUiStore((s) => s.view);
+  const tasksTab = useUiStore((s) => s.tasksTab);
   const savedTasksWidth = useSettingsStore((s) => s.settings.tasksWidth);
   const setTasksWidth = useSettingsStore((s) => s.setTasksWidth);
   const reduced = useReducedMotion();
@@ -69,27 +75,43 @@ export function Window({ tasksContent, agendaContent }: WindowProps) {
   const outerHorizontalMargin = vp.isMobile ? 8 : 16;
   const fullWindowWidth = Math.max(320, vp.width - outerHorizontalMargin * 2);
 
+  const isTasksView = view === 'tasks';
+  const isTodo = isTasksView && tasksTab === 'todo';
+  const isFlow = isTasksView && tasksTab === 'flow';
+  const isAgenda = view === 'agenda';
+
   const desiredWidth = dragWidth ?? savedTasksWidth ?? DEFAULT_TASKS_WIDTH;
+  const desktopMaxTodoWidth = vp.isDesktopRail
+    ? Math.max(MIN_TASKS_WIDTH, fullWindowWidth - 260)
+    : fullWindowWidth;
   const targetTasksWidth = vp.isMobile
     ? fullWindowWidth
-    : Math.min(Math.max(MIN_TASKS_WIDTH, desiredWidth), fullWindowWidth);
+    : Math.min(Math.max(MIN_TASKS_WIDTH, desiredWidth), desktopMaxTodoWidth);
 
-  const sideInset = Math.max(
+  const todoSideInset = Math.max(
     0,
     Math.round((fullWindowWidth - targetTasksWidth) / 2)
   );
-  const bottomInset = vp.isMobile ? 88 : 96; // desktop: 112 - 16 = 96; mobile: 96 - 8 = 88
+  const todoBottomInset = vp.isMobile ? 88 : 96;
 
-  const isTasks = view === 'tasks';
+  // In flow mode, reserve 126px on the left on desktop so the curved ArcPicker sits clean & unobstructed
+  const flowLeftInset = vp.isDesktopRail ? 126 : 0;
+  const flowTopOffset = !vp.isDesktopRail ? 52 : 0;
+
+  // On mobile/tablet (< 1024px) inside tasks/todo, reserve subtle top room for the compact picker bar
+  const todoTopOffset = !vp.isDesktopRail ? 52 : 0;
+
   const isResizing = dragWidth !== null;
 
-  const targetClipPath = isTasks
-    ? `inset(0px ${sideInset}px ${bottomInset}px ${sideInset}px round ${radius}px)`
-    : `inset(0px 0px 0px 0px round ${radius}px)`;
+  const targetClipPath = isTodo
+    ? `inset(${todoTopOffset}px ${todoSideInset}px ${todoBottomInset}px ${todoSideInset}px round ${radius}px)`
+    : isFlow
+      ? `inset(${flowTopOffset}px 0px 0px ${flowLeftInset}px round ${radius}px)`
+      : `inset(0px 0px 0px 0px round ${radius}px)`;
 
   const startEdgeResize = useCallback(
     (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
-      if (vp.isMobile || !isTasks) return;
+      if (vp.isMobile || !isTodo) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -106,11 +128,9 @@ export function Window({ tasksContent, agendaContent }: WindowProps) {
         const session = dragSessionRef.current;
         if (!session) return;
         const dx = ev.clientX - session.startX;
-        // Symmetric resize around center so the window stays balanced
         const delta = session.side === 'right' ? dx * 2 : -dx * 2;
-        const maxAllowed = Math.max(MIN_TASKS_WIDTH, fullWindowWidth);
         const clamped = Math.min(
-          maxAllowed,
+          desktopMaxTodoWidth,
           clampTasksWidth(session.startWidth + delta)
         );
         session.latestWidth = clamped;
@@ -134,7 +154,7 @@ export function Window({ tasksContent, agendaContent }: WindowProps) {
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
     },
-    [fullWindowWidth, isTasks, setTasksWidth, targetTasksWidth, vp.isMobile]
+    [desktopMaxTodoWidth, isTodo, setTasksWidth, targetTasksWidth, vp.isMobile]
   );
 
   const resetWidth = useCallback(() => {
@@ -167,7 +187,7 @@ export function Window({ tasksContent, agendaContent }: WindowProps) {
             ? { duration: 0 }
             : pickTransition(spring.morph, reduced)
         }
-        className="relative h-full w-full overflow-hidden bg-[var(--window)]"
+        className="relative h-full w-full overflow-clip bg-[var(--window)]"
         style={{ borderRadius: radius }}
       >
         {/* Agenda layer — always laid out at full size underneath so canvas never re-measures */}
@@ -175,18 +195,16 @@ export function Window({ tasksContent, agendaContent }: WindowProps) {
           id="panel-agenda"
           role="tabpanel"
           aria-labelledby="tab-agenda"
-          aria-hidden={isTasks}
-          inert={isTasks || undefined}
+          aria-hidden={!isAgenda}
+          inert={!isAgenda || undefined}
           initial={false}
-          animate={{
-            opacity: isTasks ? 0 : 1,
-          }}
+          animate={{ opacity: isAgenda ? 1 : 0 }}
           transition={{ duration: reduced ? t.reduced : 0.24, ease: ease.out }}
           className="absolute inset-0 overflow-hidden border border-[var(--hairline)] bg-[var(--window)]"
           style={{
             borderRadius: radius,
-            visibility: isTasks ? 'hidden' : 'visible',
-            pointerEvents: isTasks ? 'none' : 'auto',
+            visibility: isAgenda ? 'visible' : 'hidden',
+            pointerEvents: isAgenda ? 'auto' : 'none',
             isolation: 'isolate',
             contain: 'layout paint',
           }}
@@ -194,40 +212,71 @@ export function Window({ tasksContent, agendaContent }: WindowProps) {
           {agendaContent}
         </motion.section>
 
-        {/* Tasks layer — positioned at exact tasks rect inside the clip */}
+        {/* Flow layer — wide agent-orchestration studio */}
+        <motion.section
+          id="panel-flow"
+          role="tabpanel"
+          aria-label="flow studio"
+          aria-hidden={!isFlow}
+          inert={!isFlow || undefined}
+          initial={false}
+          animate={
+            reduced
+              ? { opacity: isFlow ? 1 : 0 }
+              : {
+                  opacity: isFlow ? 1 : 0,
+                  scale: isFlow ? 1 : 0.985,
+                }
+          }
+          transition={{ duration: reduced ? t.reduced : 0.24, ease: ease.out }}
+          className="absolute right-0 bottom-0 overflow-clip border border-[var(--hairline)] bg-[var(--window)]"
+          style={{
+            top: `${flowTopOffset}px`,
+            left: `${flowLeftInset}px`,
+            borderRadius: radius,
+            visibility: isFlow ? 'visible' : 'hidden',
+            pointerEvents: isFlow ? 'auto' : 'none',
+            isolation: 'isolate',
+          }}
+        >
+          {flowContent}
+        </motion.section>
+
+        {/* Todo layer — centered resizable card */}
         <motion.section
           id="panel-tasks"
           role="tabpanel"
           aria-labelledby="tab-tasks"
-          aria-hidden={!isTasks}
-          inert={!isTasks || undefined}
+          aria-hidden={!isTodo}
+          inert={!isTodo || undefined}
           initial={false}
           animate={
             reduced
-              ? { opacity: isTasks ? 1 : 0 }
+              ? { opacity: isTodo ? 1 : 0 }
               : {
-                  opacity: isTasks ? 1 : 0,
-                  scale: isTasks ? 1 : 0.98,
-                  filter: isTasks ? 'blur(0px)' : 'blur(4px)',
+                  opacity: isTodo ? 1 : 0,
+                  scale: isTodo ? 1 : 0.98,
+                  filter: isTodo ? 'blur(0px)' : 'blur(4px)',
                 }
           }
           transition={{ duration: reduced ? t.reduced : 0.22, ease: ease.out }}
-          className="absolute top-0 overflow-hidden border border-[var(--hairline)] bg-[var(--window)]"
+          className="absolute overflow-hidden border border-[var(--hairline)] bg-[var(--window)]"
           style={{
-            left: `${sideInset}px`,
-            right: `${sideInset}px`,
-            bottom: `${bottomInset}px`,
+            top: `${todoTopOffset}px`,
+            left: `${todoSideInset}px`,
+            right: `${todoSideInset}px`,
+            bottom: `${todoBottomInset}px`,
             borderRadius: radius,
-            visibility: isTasks ? 'visible' : 'hidden',
-            pointerEvents: isTasks ? 'auto' : 'none',
+            visibility: isTodo ? 'visible' : 'hidden',
+            pointerEvents: isTodo ? 'auto' : 'none',
           }}
         >
           {tasksContent}
         </motion.section>
       </motion.div>
 
-      {/* Desktop drag-to-resize left & right handles for the Tasks window */}
-      {isTasks && !vp.isMobile && (
+      {/* Desktop drag-to-resize left & right handles for the Todo window */}
+      {isTodo && !vp.isMobile && (
         <>
           <div
             role="separator"
@@ -239,8 +288,9 @@ export function Window({ tasksContent, agendaContent }: WindowProps) {
             onDoubleClick={resetWidth}
             className="group absolute top-6 z-20 hidden w-4 cursor-ew-resize items-center justify-center sm:flex"
             style={{
-              left: `${Math.max(0, sideInset - 8)}px`,
-              bottom: `${bottomInset + 24}px`,
+              top: `${todoTopOffset + 24}px`,
+              left: `${Math.max(0, todoSideInset - 8)}px`,
+              bottom: `${todoBottomInset + 24}px`,
             }}
           >
             <span
@@ -262,8 +312,9 @@ export function Window({ tasksContent, agendaContent }: WindowProps) {
             onDoubleClick={resetWidth}
             className="group absolute top-6 z-20 hidden w-4 cursor-ew-resize items-center justify-center sm:flex"
             style={{
-              right: `${Math.max(0, sideInset - 8)}px`,
-              bottom: `${bottomInset + 24}px`,
+              top: `${todoTopOffset + 24}px`,
+              right: `${Math.max(0, todoSideInset - 8)}px`,
+              bottom: `${todoBottomInset + 24}px`,
             }}
           >
             <span
@@ -275,7 +326,6 @@ export function Window({ tasksContent, agendaContent }: WindowProps) {
             />
           </div>
 
-          {/* Live pixel width readout while dragging */}
           {isResizing && (
             <div className="pointer-events-none absolute left-1/2 top-2 z-30 -translate-x-1/2 rounded-full border border-[var(--glass-edge)] bg-[var(--glass-strong)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-2)] shadow-sm">
               {Math.round(targetTasksWidth)}px

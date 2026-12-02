@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import { getCanvasSlug } from '@/lib/slug';
 import { useCanvasesStore } from '@/lib/store/canvases';
 import { useSettingsStore } from '@/lib/store/settings';
 import { useTasksStore } from '@/lib/store/tasks';
@@ -83,8 +84,8 @@ export function useGlobalHotkeys() {
         return;
       }
 
-      // Undo / Redo in tasks view (tldraw handles its own in agenda view)
-      if (mod && lower === 'z' && ui.view === 'tasks') {
+      // Undo / Redo in todo view (flow & agenda handle their own undo stacks)
+      if (mod && lower === 'z' && ui.view === 'tasks' && ui.tasksTab === 'todo') {
         e.preventDefault();
         if (e.shiftKey) {
           tasksStore.redo();
@@ -96,18 +97,29 @@ export function useGlobalHotkeys() {
 
       if (mod) return;
 
-      // Two-key chord: g then t / g then a
+      const agendaSlug = getCanvasSlug(
+        canvasesStore.activeCanvasId,
+        canvasesStore.canvases
+      );
+
+      // Two-key chord: g then t (todo) / g then f (flow) / g then a (agenda)
       if (gPendingRef.current !== null) {
         clearGChord();
         if (lower === 't') {
           e.preventDefault();
-          ui.setView('tasks', canvasesStore.activeCanvasId);
+          ui.setTasksTab('todo');
+          settingsStore.setLastView('tasks');
+          return;
+        }
+        if (lower === 'f') {
+          e.preventDefault();
+          ui.setTasksTab('flow');
           settingsStore.setLastView('tasks');
           return;
         }
         if (lower === 'a') {
           e.preventDefault();
-          ui.setView('agenda', canvasesStore.activeCanvasId);
+          ui.setView('agenda', agendaSlug);
           settingsStore.setLastView('agenda');
           return;
         }
@@ -120,11 +132,11 @@ export function useGlobalHotkeys() {
         return;
       }
 
-      // Direct view switches: 1 -> tasks, 2 -> agenda (only when not drawing in tldraw unless tasks)
+      // Direct view switches: 1 -> tasks, 2 -> agenda
       if (key === '1' && !e.altKey && !e.shiftKey) {
         if (ui.view !== 'tasks') {
           e.preventDefault();
-          ui.setView('tasks', canvasesStore.activeCanvasId);
+          ui.setView('tasks');
           settingsStore.setLastView('tasks');
         }
         return;
@@ -132,7 +144,7 @@ export function useGlobalHotkeys() {
       if (key === '2' && !e.altKey && !e.shiftKey) {
         if (ui.view !== 'agenda') {
           e.preventDefault();
-          ui.setView('agenda', canvasesStore.activeCanvasId);
+          ui.setView('agenda', agendaSlug);
           settingsStore.setLastView('agenda');
         }
         return;
@@ -152,7 +164,16 @@ export function useGlobalHotkeys() {
         return;
       }
 
-      // Tasks view shortcuts
+      // Flow tab does not consume todo-list navigation keys
+      if (ui.tasksTab === 'flow') {
+        if (key === '/') {
+          e.preventDefault();
+          ui.openCapture();
+        }
+        return;
+      }
+
+      // Todo view shortcuts
       if (key === '/' || lower === 'c') {
         e.preventDefault();
         ui.openCapture();

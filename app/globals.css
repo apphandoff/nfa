@@ -478,13 +478,65 @@ html.tab-hidden .sync-dot-pulse {
 }
 
 /* =========================================================
+   FLOW STUDIO — HOLOGRAPHIC FOIL SHEEN & CONDUIT PULSE
+   ========================================================= */
+@keyframes nfa-flow-sheen {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translateX(220%) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+.flow-foil-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(52, 211, 153, 0.22) 38%,
+    rgba(255, 255, 255, 0.24) 50%,
+    rgba(125, 211, 252, 0.2) 64%,
+    transparent 100%
+  );
+  animation: nfa-flow-sheen 1.25s cubic-bezier(0.16, 1, 0.3, 1) 1 forwards;
+}
+
+@keyframes nfa-flow-edge-dash {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.flow-edge-pulse {
+  animation: nfa-flow-edge-dash 1.1s linear infinite;
+}
+
+html.tab-hidden .flow-edge-pulse {
+  animation-play-state: paused;
+}
+
+/* =========================================================
    REDUCED MOTION (B10-20)
    ========================================================= */
 @media (prefers-reduced-motion: reduce) {
   .limb-clouds,
   .hero-dot-pulse,
   .sync-dot-pulse,
-  .pill-empty-pulse {
+  .pill-empty-pulse,
+  .flow-edge-pulse,
+  .flow-foil-sheen::after {
     animation: none !important;
   }
 }

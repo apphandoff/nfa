@@ -7,6 +7,7 @@ import {
   positionAtBottom,
   renumberItems,
 } from '@/lib/position';
+import { getCanvasSlug } from '@/lib/slug';
 import { useSettingsStore } from '@/lib/store/settings';
 import { useUiStore } from '@/lib/store/ui';
 import {
@@ -80,11 +81,12 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
   },
 
   setActiveCanvas: (id) => {
-    if (!get().canvases.some((c) => c.id === id)) return;
+    const list = get().canvases;
+    if (!list.some((c) => c.id === id)) return;
     set({ activeCanvasId: id });
     useSettingsStore.getState().setLastCanvasId(id);
     if (useUiStore.getState().view === 'agenda') {
-      useUiStore.getState().setView('agenda', id);
+      useUiStore.getState().setView('agenda', getCanvasSlug(id, list));
     }
   },
 
@@ -114,7 +116,7 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
     persistCanvasesMeta(next);
     useSettingsStore.getState().setLastCanvasId(id);
     if (useUiStore.getState().view === 'agenda') {
-      useUiStore.getState().setView('agenda', id);
+      useUiStore.getState().setView('agenda', getCanvasSlug(id, next));
     }
 
     writeQueue.enqueue({
@@ -147,6 +149,14 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
     );
     set({ canvases: next, renamingCanvasId: null });
     persistCanvasesMeta(next);
+    if (
+      useUiStore.getState().view === 'agenda' &&
+      get().activeCanvasId === id
+    ) {
+      useUiStore.getState().syncCleanPath('agenda', {
+        canvasSlug: getCanvasSlug(id, next),
+      });
+    }
 
     if (existing.name !== name) {
       writeQueue.enqueue({
@@ -208,6 +218,9 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
       dirty: false,
     });
     useSettingsStore.getState().setLastCanvasId(newId);
+    if (useUiStore.getState().view === 'agenda') {
+      useUiStore.getState().setView('agenda', getCanvasSlug(newId, next));
+    }
 
     writeQueue.enqueue({
       opId: crypto.randomUUID(),
@@ -270,6 +283,11 @@ export const useCanvasesStore = create<CanvasesStore>((set, get) => ({
     persistCanvasesMeta(remaining);
     if (wasActive && nextActive) {
       useSettingsStore.getState().setLastCanvasId(nextActive);
+      if (useUiStore.getState().view === 'agenda') {
+        useUiStore
+          .getState()
+          .setView('agenda', getCanvasSlug(nextActive, remaining));
+      }
     }
   },
 

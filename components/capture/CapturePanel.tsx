@@ -16,11 +16,11 @@ import { useCanvasesStore } from '@/lib/store/canvases';
 import { useSettingsStore } from '@/lib/store/settings';
 import { useTasksStore } from '@/lib/store/tasks';
 import { useUiStore } from '@/lib/store/ui';
+import { getCanvasSlug } from '@/lib/slug';
 import { TASK_STATUS_ORDER, type TaskStatus } from '@/lib/types';
 
 type ResultItem =
   | { kind: 'add'; id: string; text: string; status: TaskStatus; flatIndex: number }
-  | { kind: 'goto-view'; id: string; label: string; view: 'tasks' | 'agenda'; flatIndex: number }
   | { kind: 'goto-canvas'; id: string; label: string; canvasId: string; flatIndex: number }
   | { kind: 'task'; id: string; label: string; taskId: string; status: TaskStatus; flatIndex: number };
 
@@ -34,13 +34,13 @@ function CapturePanelInner({
   const captureStatus = useUiStore((s) => s.captureStatus);
   const setCaptureStatus = useUiStore((s) => s.setCaptureStatus);
   const setView = useUiStore((s) => s.setView);
+  const setTasksTab = useUiStore((s) => s.setTasksTab);
   const setFocusedTaskId = useUiStore((s) => s.setFocusedTaskId);
   const flashTaskHighlight = useUiStore((s) => s.flashTaskHighlight);
 
   const tasks = useTasksStore((s) => s.tasks);
   const addTask = useTasksStore((s) => s.addTask);
   const canvases = useCanvasesStore((s) => s.canvases);
-  const activeCanvasId = useCanvasesStore((s) => s.activeCanvasId);
   const setActiveCanvas = useCanvasesStore((s) => s.setActiveCanvas);
   const setLastView = useSettingsStore((s) => s.setLastView);
   const reduced = useReducedMotion();
@@ -70,20 +70,9 @@ function CapturePanelInner({
     let idx = 0;
 
     if (!trimmed) {
-      const goToItems: ResultItem[] = [
-        { kind: 'goto-view', id: 'goto:tasks', label: 'tasks', view: 'tasks', flatIndex: idx++ },
-        { kind: 'goto-view', id: 'goto:agenda', label: 'agenda', view: 'agenda', flatIndex: idx++ },
-        ...canvases.map((c) => ({
-          kind: 'goto-canvas' as const,
-          id: `canvas:${c.id}`,
-          label: c.name,
-          canvasId: c.id,
-          flatIndex: idx++,
-        })),
-      ];
       return {
-        sections: [{ title: 'GO TO', items: goToItems }],
-        flatItems: goToItems,
+        sections: [],
+        flatItems: [],
       };
     }
 
@@ -161,23 +150,16 @@ function CapturePanelInner({
       return;
     }
 
-    if (item.kind === 'goto-view') {
-      setView(item.view, activeCanvasId);
-      setLastView(item.view);
-      onClose();
-      return;
-    }
-
     if (item.kind === 'goto-canvas') {
       setActiveCanvas(item.canvasId);
-      setView('agenda', item.canvasId);
+      setView('agenda', getCanvasSlug(item.canvasId, canvases));
       setLastView('agenda');
       onClose();
       return;
     }
 
     if (item.kind === 'task') {
-      setView('tasks', activeCanvasId);
+      setTasksTab('todo');
       setLastView('tasks');
       setFocusedTaskId(item.taskId);
       onClose();
@@ -362,53 +344,47 @@ function CapturePanelInner({
           })}
         </motion.div>
 
-        {/* Hairline divider */}
-        <div className="my-3 h-px shrink-0 bg-[var(--hairline)]" />
+        {/* Hairline divider + results (only shown while typing — no GO TO clutter) */}
+        {sections.length > 0 && (
+          <>
+            <div className="my-3 h-px shrink-0 bg-[var(--hairline)]" />
 
-        {/* 3. Body */}
-        <motion.div
-          initial={reduced ? false : { opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.18, delay: reduced ? 0 : 0.06, ease: ease.out }}
-          className="nfa-scroll flex-1 overflow-y-auto pr-0.5"
-        >
-          {sections.map((section, sectionIdx) => (
-            <div key={section.title} className={sectionIdx > 0 ? 'mt-3' : ''}>
-              <div className="mb-1 px-2">
-                <span className="mono-label text-[var(--text-3)]">
-                  {section.title}
-                </span>
-              </div>
+            <motion.div
+              initial={reduced ? false : { opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18, delay: reduced ? 0 : 0.06, ease: ease.out }}
+              className="nfa-scroll flex-1 overflow-y-auto pr-0.5"
+            >
+              {sections.map((section, sectionIdx) => (
+                <div key={section.title} className={sectionIdx > 0 ? 'mt-3' : ''}>
+                  <div className="mb-1 px-2">
+                    <span className="mono-label text-[var(--text-3)]">
+                      {section.title}
+                    </span>
+                  </div>
 
-              <div className="flex flex-col gap-0.5">
-                {section.items.map((item) => {
-                  const isSelected = item.flatIndex === clampedSelectedIndex;
+                  <div className="flex flex-col gap-0.5">
+                    {section.items.map((item) => {
+                      const isSelected = item.flatIndex === clampedSelectedIndex;
 
-                  const tileIcon =
-                    item.kind === 'add' ? (
-                      <HugeiconsIcon
-                        icon={icons.add}
-                        size={18}
-                        strokeWidth={1.5}
-                        color="currentColor"
-                      />
-                    ) : item.kind === 'goto-view' ? (
-                      <HugeiconsIcon
-                        icon={item.view === 'tasks' ? icons.tasks : icons.agenda}
-                        size={18}
-                        strokeWidth={1.5}
-                        color="currentColor"
-                      />
-                    ) : item.kind === 'goto-canvas' ? (
-                      <HugeiconsIcon
-                        icon={icons.agenda}
-                        size={18}
-                        strokeWidth={1.5}
-                        color="currentColor"
-                      />
-                    ) : (
-                      <StatusGlyph status={item.status} animateChange={false} />
-                    );
+                      const tileIcon =
+                        item.kind === 'add' ? (
+                          <HugeiconsIcon
+                            icon={icons.add}
+                            size={18}
+                            strokeWidth={1.5}
+                            color="currentColor"
+                          />
+                        ) : item.kind === 'goto-canvas' ? (
+                          <HugeiconsIcon
+                            icon={icons.agenda}
+                            size={18}
+                            strokeWidth={1.5}
+                            color="currentColor"
+                          />
+                        ) : (
+                          <StatusGlyph status={item.status} animateChange={false} />
+                        );
 
                   return (
                     <button
@@ -463,7 +439,9 @@ function CapturePanelInner({
               </div>
             </div>
           ))}
-        </motion.div>
+            </motion.div>
+          </>
+        )}
 
         {/* 4. Footer */}
         <div className="mt-3 flex h-5 shrink-0 items-center justify-between border-t border-[var(--hairline)] pt-2.5">

@@ -37,6 +37,7 @@ export interface CanvasMeta {
 export type ThemePref = 'auto' | 'space' | 'paper';
 export type ResolvedTheme = 'space' | 'paper';
 export type ViewMode = 'tasks' | 'agenda';
+export type TasksSubView = 'todo' | 'flow';
 
 export const MIN_TASKS_WIDTH = 520;
 export const DEFAULT_TASKS_WIDTH = 640;
@@ -73,4 +74,9 @@ export interface InitialBootData {
   previewMode?: 'empty' | 'seeded';
   /** True when SSR skipped Supabase queries because client already holds fresh local cache */
   bootFromLocalCache?: boolean;
+  /** Route-driven initial view & sub-tab (/todo, /flow, /agenda/[slug]) */
+  initialRouteView?: ViewMode;
+  initialTasksTab?: TasksSubView;
+  initialCanvasSlug?: string;
+  initialFlowSlug?: string;
 }

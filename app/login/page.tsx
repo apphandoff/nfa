@@ -68,7 +68,7 @@ export default function LoginPage() {
 
         setExiting(true);
         window.setTimeout(() => {
-          router.replace('/');
+          router.replace('/todo');
           router.refresh();
         }, reduced ? 80 : 220);
       } catch {
