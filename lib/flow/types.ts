@@ -1,67 +1,72 @@
-export type AgentModelId =
-  | 'claude-code'
+export type FlowToolId =
   | 'claude-cowork'
-  | 'gemini-chat'
-  | 'gemini-aistudio'
-  | 'gemini-antigravity'
-  | 'openai-codex'
-  | 'grok-bots';
+  | 'claude-code'
+  | 'aistudio'
+  | 'antigravity'
+  | 'gemini'
+  | 'codex'
+  | 'grok'
+  | 'brain';
 
-export type WorkKindId =
-  | 'website'
-  | 'video'
-  | 'skill'
+export type OutputFormatId = 'mp4' | 'mp3' | 'image' | 'any-text' | 'zip';
+
+export type TaskTypeId =
   | 'markdown'
-  | 'using-skills'
   | 'python'
+  | 'skill-creation'
+  | 'video'
+  | 'website'
   | 'research';
 
-export type ManualKindId =
-  | 'thinking'
-  | 'github'
-  | 'vercel'
-  | 'figma'
-  | 'x'
-  | 'instagram'
-  | 'doomscrolling'
-  | 'orchestration';
+export type FlowCardStatus = 'completed' | 'incomplete';
 
-export type BrainKindId = 'think' | 'review-outputs' | 'brainstorm';
+export type FlowCardStage = 'draft' | 'in-progress' | 'in-review';
 
-export type FlowNodeKind = 'agent' | 'output' | 'brain' | 'manual' | 'decision';
+export type FlowCardVisualKind =
+  | 'completed'
+  | 'progress'
+  | 'in-review'
+  | 'in-progress'
+  | 'ready'
+  | 'draft';
 
-export type FlowNodeStatus = 'idle' | 'handed_off' | 'done';
+export type FlowSubStepStatus = 'done' | 'active' | 'pending';
 
-export interface FlowNode {
+export interface FlowSubStep {
   id: string;
-  kind: FlowNodeKind;
-  title: string;
-  subtitle?: string;
-  notes?: string;
+  text: string;
+  status: FlowSubStepStatus;
+}
+
+export interface FlowArtifact {
+  name: string;
+  format: OutputFormatId;
+}
+
+/**
+ * Minimal canonical card structure stored in Supabase and rendered directly.
+ * `input` is persisted faithfully in JSON and intentionally not rendered on the card.
+ */
+export interface FlowCard {
+  id: string;
+  tool: FlowToolId;
+  task: string;
+  status: FlowCardStatus;
+  stage?: FlowCardStage;
+  type?: TaskTypeId[];
+  account?: string;
+  input?: FlowArtifact;
+  output?: FlowArtifact;
+  actionable_step?: string;
+  steps?: FlowSubStep[];
   x: number;
   y: number;
-  status: FlowNodeStatus;
-  /** For kind === 'agent' */
-  model?: AgentModelId;
-  workKind?: WorkKindId;
-  /** For kind === 'output' — expected files/deliverables from upstream agent */
-  artifacts?: string[];
-  /** For kind === 'brain' */
-  brainKind?: BrainKindId;
-  /** For kind === 'manual' */
-  manualKind?: ManualKindId;
-  /** For kind === 'decision' — quick note on decision criteria */
-  decisionPrompt?: string;
 }
 
 export interface FlowEdge {
   id: string;
   source: string;
   target: string;
-  /** Optional branch label (e.g. "looks clean → ship", "needs tweak") */
-  label?: string;
-  /** True when the edge carries a required output artifact gate */
-  isOutputGate?: boolean;
 }
 
 export interface FlowViewport {
@@ -74,146 +79,84 @@ export interface FlowProject {
   id: string;
   name: string;
   slug: string;
-  description: string;
-  nodes: FlowNode[];
+  cards: FlowCard[];
   edges: FlowEdge[];
   viewport: FlowViewport;
   createdAt: string;
   updatedAt: string;
 }
 
-export interface AgentModelMeta {
-  id: AgentModelId;
-  family: 'claude' | 'gemini' | 'openai' | 'grok';
-  label: string;
-  shortLabel: string;
-  surface: string;
-  accent: string;
+export interface FlowCollectionPayload {
+  flows: FlowProject[];
+  accounts: string[];
+  activeFlowId?: string;
 }
 
-export const AGENT_MODELS: readonly AgentModelMeta[] = [
-  {
-    id: 'claude-code',
-    family: 'claude',
-    label: 'Claude Code',
-    shortLabel: 'claude · code',
-    surface: 'terminal agent',
-    accent: '#D97757',
-  },
-  {
-    id: 'claude-cowork',
-    family: 'claude',
-    label: 'Claude Cowork',
-    shortLabel: 'claude · cowork',
-    surface: 'desktop cowork',
-    accent: '#E08A6B',
-  },
-  {
-    id: 'gemini-aistudio',
-    family: 'gemini',
-    label: 'Gemini AI Studio',
-    shortLabel: 'gemini · aistudio',
-    surface: 'ai studio build',
-    accent: '#5B9BFF',
-  },
-  {
-    id: 'gemini-antigravity',
-    family: 'gemini',
-    label: 'Gemini Antigravity',
-    shortLabel: 'gemini · antigravity',
-    surface: 'agentic ide',
-    accent: '#7C8CFF',
-  },
-  {
-    id: 'gemini-chat',
-    family: 'gemini',
-    label: 'Gemini Chat',
-    shortLabel: 'gemini · chat',
-    surface: 'conversational',
-    accent: '#4FA8FF',
-  },
-  {
-    id: 'openai-codex',
-    family: 'openai',
-    label: 'OpenAI Codex',
-    shortLabel: 'openai · codex',
-    surface: 'code runner',
-    accent: '#10B981',
-  },
-  {
-    id: 'grok-bots',
-    family: 'grok',
-    label: 'Grok Bots',
-    shortLabel: 'grok · bots',
-    surface: 'x + research bots',
-    accent: '#A1A1AA',
-  },
+export const FLOW_TOOLS: readonly FlowToolId[] = [
+  'claude-cowork',
+  'claude-code',
+  'aistudio',
+  'antigravity',
+  'gemini',
+  'codex',
+  'grok',
+  'brain',
 ] as const;
 
-export const WORK_KINDS: ReadonlyArray<{
-  id: WorkKindId;
-  label: string;
-  short: string;
-}> = [
-  { id: 'website', label: 'website creation', short: 'web' },
-  { id: 'video', label: 'video editing', short: 'video' },
-  { id: 'skill', label: 'skill creation', short: 'new skill' },
-  { id: 'markdown', label: '.md creation', short: '.md' },
-  { id: 'using-skills', label: 'using skills', short: '/skill' },
-  { id: 'python', label: 'python work', short: 'python' },
-  { id: 'research', label: 'research', short: 'research' },
+export const OUTPUT_FORMATS: readonly OutputFormatId[] = [
+  'mp4',
+  'mp3',
+  'image',
+  'any-text',
+  'zip',
 ] as const;
 
-export const MANUAL_KINDS: ReadonlyArray<{
-  id: ManualKindId;
-  label: string;
-  hint: string;
-  accent: string;
-}> = [
-  { id: 'thinking', label: 'thinking 💀', hint: 'stare at the ceiling', accent: '#A78BFA' },
-  { id: 'orchestration', label: 'orchestration', hint: 'direct the agents', accent: '#60A5FA' },
-  { id: 'github', label: 'github', hint: 'commit · branch · pr', accent: '#E4E4E7' },
-  { id: 'vercel', label: 'vercel', hint: 'deploy · check logs', accent: '#F4F4F5' },
-  { id: 'figma', label: 'figma', hint: 'frames · layout · polish', accent: '#F24E1E' },
-  { id: 'x', label: 'x', hint: 'post · thread · launch', accent: '#E4E4E7' },
-  { id: 'instagram', label: 'instagram', hint: 'reel · carousel · story', accent: '#EC4899' },
-  { id: 'doomscrolling', label: 'doomscrolling 💀💀', hint: 'tactical side quest', accent: '#F59E0B' },
+export const TASK_TYPES: readonly TaskTypeId[] = [
+  'markdown',
+  'python',
+  'skill-creation',
+  'video',
+  'website',
+  'research',
 ] as const;
 
-export const BRAIN_KINDS: ReadonlyArray<{
-  id: BrainKindId;
-  label: string;
-  prompt: string;
-}> = [
-  {
-    id: 'review-outputs',
-    label: 'review outputs',
-    prompt: 'inspect what the agents built before unlocking next branch',
-  },
-  {
-    id: 'think',
-    label: 'deep think',
-    prompt: 'pause, zoom out, decide taste & direction manually',
-  },
-  {
-    id: 'brainstorm',
-    label: 'brainstorm',
-    prompt: 'sketch fresh angles or new skill ideas before handing off',
-  },
+export const DEFAULT_ACCOUNTS: readonly string[] = [
+  'handoff',
+  'devagents',
+  'founder',
 ] as const;
 
-export function getAgentModelMeta(id?: AgentModelId): AgentModelMeta {
-  return AGENT_MODELS.find((m) => m.id === id) ?? AGENT_MODELS[0];
+export const CARD_WIDTH = 368;
+export const CARD_EXPANDED_WIDTH = 448;
+export const CARD_MIN_HEIGHT = 198;
+export const CARD_HORIZONTAL_GAP = 88;
+export const CARD_HORIZONTAL_PITCH = CARD_WIDTH + CARD_HORIZONTAL_GAP;
+export const CARD_VERTICAL_PITCH = 286;
+
+export function isFlowToolId(value: unknown): value is FlowToolId {
+  return typeof value === 'string' && (FLOW_TOOLS as readonly string[]).includes(value);
 }
 
-export function getWorkKindMeta(id?: WorkKindId) {
-  return WORK_KINDS.find((w) => w.id === id) ?? WORK_KINDS[0];
+export function isFlowCardStage(value: unknown): value is FlowCardStage {
+  return value === 'draft' || value === 'in-progress' || value === 'in-review';
 }
 
-export function getManualKindMeta(id?: ManualKindId) {
-  return MANUAL_KINDS.find((m) => m.id === id) ?? MANUAL_KINDS[0];
+export function isFlowSubStepStatus(value: unknown): value is FlowSubStepStatus {
+  return value === 'done' || value === 'active' || value === 'pending';
 }
 
-export function getBrainKindMeta(id?: BrainKindId) {
-  return BRAIN_KINDS.find((b) => b.id === id) ?? BRAIN_KINDS[0];
+export function isOutputFormatId(value: unknown): value is OutputFormatId {
+  return (
+    typeof value === 'string' &&
+    (OUTPUT_FORMATS as readonly string[]).includes(value)
+  );
+}
+
+export function isTaskTypeId(value: unknown): value is TaskTypeId {
+  return typeof value === 'string' && (TASK_TYPES as readonly string[]).includes(value);
+}
+
+export function sanitizeAccountName(raw: string): string {
+  const firstWord = raw.trim().split(/\s+/)[0] ?? '';
+  return firstWord.replace(/[^\w.-]/g, '').slice(0, 32);
 }

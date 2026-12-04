@@ -2,29 +2,76 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { FlowFxLayer } from '@/components/flow/FlowFxLayer';
-import { FlowInspector } from '@/components/flow/FlowInspector';
-import { FlowNodeCard, NODE_WIDTH } from '@/components/flow/FlowNodeCard';
-import { getFlowProgress, getNodeReadiness } from '@/lib/flow/engine';
+import { FlowNodeCard } from '@/components/flow/FlowNodeCard';
+import { RailToc, type RailTocItem } from '@/components/ui/rail-toc';
+import {
+  canCompleteCard,
+  formatShortTaskLabel,
+  getCurrentStepIndex,
+  orderFlowChain,
+  shouldCardWidenOnExpand,
+} from '@/lib/flow/engine';
 import { useFlowStore } from '@/lib/flow/store';
-import type { FlowNode, FlowNodeKind } from '@/lib/flow/types';
+import {
+  CARD_EXPANDED_WIDTH,
+  CARD_MIN_HEIGHT,
+  CARD_WIDTH,
+  type FlowCard,
+} from '@/lib/flow/types';
 import { useUiStore } from '@/lib/store/ui';
 
-const ESTIMATED_NODE_HEIGHT = 156;
+const LS_PROGRESS_POS_KEY = 'nfa:v3:progressPos';
+const PROGRESS_DEFAULT_WIDTH = 320;
+const PROGRESS_DEFAULT_HEIGHT = 288;
 
 function bezierPath(x1: number, y1: number, x2: number, y2: number): string {
-  const dx = Math.max(64, Math.abs(x2 - x1) * 0.48);
+  const dx = Math.max(56, Math.abs(x2 - x1) * 0.44);
   return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+}
+
+interface ProgressPanelPos {
+  x: number;
+  y: number;
+}
+
+function readSavedProgressPos(): ProgressPanelPos | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(LS_PROGRESS_POS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+    if (
+      typeof parsed.x === 'number' &&
+      Number.isFinite(parsed.x) &&
+      typeof parsed.y === 'number' &&
+      Number.isFinite(parsed.y)
+    ) {
+      return { x: parsed.x, y: parsed.y };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveProgressPos(pos: ProgressPanelPos) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LS_PROGRESS_POS_KEY, JSON.stringify(pos));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function FlowView() {
   const reduced = useReducedMotion();
+
   const flows = useFlowStore((s) => s.flows);
+  const accounts = useFlowStore((s) => s.accounts);
   const activeFlowId = useFlowStore((s) => s.activeFlowId);
   const hydrated = useFlowStore((s) => s.hydrated);
-  const selectedNodeId = useFlowStore((s) => s.selectedNodeId);
+  const selectedCardId = useFlowStore((s) => s.selectedCardId);
   const selectedEdgeId = useFlowStore((s) => s.selectedEdgeId);
-  const recentlyUnlockedIds = useFlowStore((s) => s.recentlyUnlockedIds);
 
   const hydrateFlows = useFlowStore((s) => s.hydrateFlows);
   const setActiveFlow = useFlowStore((s) => s.setActiveFlow);
@@ -32,20 +79,31 @@ export function FlowView() {
   const renameFlow = useFlowStore((s) => s.renameFlow);
   const duplicateFlow = useFlowStore((s) => s.duplicateFlow);
   const deleteFlow = useFlowStore((s) => s.deleteFlow);
-  const selectNode = useFlowStore((s) => s.selectNode);
+  const selectCard = useFlowStore((s) => s.selectCard);
   const selectEdge = useFlowStore((s) => s.selectEdge);
   const setViewport = useFlowStore((s) => s.setViewport);
-  const addNode = useFlowStore((s) => s.addNode);
-  const moveNode = useFlowStore((s) => s.moveNode);
-  const connectNodes = useFlowStore((s) => s.connectNodes);
-  const setNodeStatus = useFlowStore((s) => s.setNodeStatus);
+  const addCard = useFlowStore((s) => s.addCard);
+  const updateCard = useFlowStore((s) => s.updateCard);
+  const moveCard = useFlowStore((s) => s.moveCard);
+  const commitCardMove = useFlowStore((s) => s.commitCardMove);
+  const deleteCard = useFlowStore((s) => s.deleteCard);
+  const setCardStatus = useFlowStore((s) => s.setCardStatus);
+  const toggleCardType = useFlowStore((s) => s.toggleCardType);
+  const setCardOutput = useFlowStore((s) => s.setCardOutput);
+  const addCardStep = useFlowStore((s) => s.addCardStep);
+  const updateCardStep = useFlowStore((s) => s.updateCardStep);
+  const cycleCardStepStatus = useFlowStore((s) => s.cycleCardStepStatus);
+  const deleteCardStep = useFlowStore((s) => s.deleteCardStep);
+  const connectCards = useFlowStore((s) => s.connectCards);
+  const deleteEdge = useFlowStore((s) => s.deleteEdge);
+  const addAccount = useFlowStore((s) => s.addAccount);
   const undo = useFlowStore((s) => s.undo);
   const redo = useFlowStore((s) => s.redo);
 
-  const showToast = useUiStore((s) => s.showToast);
   const setFlowUrlSlug = useUiStore((s) => s.setFlowSlug);
 
   const stageRef = useRef<HTMLDivElement>(null);
+  const progressBoxRef = useRef<HTMLDivElement>(null);
 
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [creatingFlow, setCreatingFlow] = useState(false);
@@ -53,20 +111,47 @@ export function FlowView() {
   const [renamingFlowId, setRenamingFlowId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
 
-  // Local pan/zoom/drag state so pointer movement runs at 60fps without localStorage thrash
+  // Bottom-right single "+" menu state
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [addingAccount, setAddingAccount] = useState(false);
+  const [accountDraft, setAccountDraft] = useState('');
+  const [newlyCreatedCardId, setNewlyCreatedCardId] = useState<string | null>(null);
+  const [expandedCardId, setExpandedCardId] = useState<string | null>(null);
+  const suppressCardExpandRef = useRef(false);
+
+  // Right-click icon-only menu (complete / incomplete / delete)
+  const [contextMenu, setContextMenu] = useState<{
+    cardId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
   const activeFlow = useMemo(
     () => flows.find((f) => f.id === activeFlowId) ?? flows[0],
     [flows, activeFlowId]
   );
 
   const [panZoom, setPanZoom] = useState(
-    () => activeFlow?.viewport ?? { x: 40, y: 50, zoom: 0.88 }
+    () => activeFlow?.viewport ?? { x: 48, y: 80, zoom: 0.85 }
   );
+  const [animatingPan, setAnimatingPan] = useState(false);
+
   const [connectingFromId, setConnectingFromId] = useState<string | null>(null);
   const [connectPointer, setConnectPointer] = useState<{
     x: number;
     y: number;
   } | null>(null);
+
+  // Draggable progress panel position (null = default bottom-right above "+" button)
+  const [progressPos, setProgressPos] = useState<ProgressPanelPos | null>(null);
+  const progressDragRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressProgressClickRef = useRef(false);
 
   const panSessionRef = useRef<{
     startX: number;
@@ -75,8 +160,8 @@ export function FlowView() {
     origY: number;
   } | null>(null);
 
-  const nodeDragRef = useRef<{
-    nodeId: string;
+  const cardDragRef = useRef<{
+    cardId: string;
     startX: number;
     startY: number;
     origX: number;
@@ -85,19 +170,33 @@ export function FlowView() {
   } | null>(null);
 
   const prevFlowIdRef = useRef<string | null>(null);
+  const panZoomRef = useRef(panZoom);
+  useEffect(() => {
+    panZoomRef.current = panZoom;
+  }, [panZoom]);
 
-  // Hydrate persisted flows once on client mount
+  // Hydrate persisted flows + saved progress list spot once on mount
   useEffect(() => {
     const initialSlug = useUiStore.getState().flowSlug;
     hydrateFlows(initialSlug);
+    const savedPos = readSavedProgressPos();
+    if (!savedPos) return;
+    const raf = window.requestAnimationFrame(() => {
+      setProgressPos(savedPos);
+    });
+    return () => window.cancelAnimationFrame(raf);
   }, [hydrateFlows]);
 
-  // Sync local viewport & clean URL slug whenever active flow switches (only after hydration)
+  // Sync local viewport & clean URL slug whenever active flow switches
   useEffect(() => {
     if (!hydrated || !activeFlow) return;
+    let raf: number | null = null;
     if (prevFlowIdRef.current !== activeFlow.id) {
       prevFlowIdRef.current = activeFlow.id;
-      setPanZoom(activeFlow.viewport);
+      const nextViewport = activeFlow.viewport;
+      raf = window.requestAnimationFrame(() => {
+        setPanZoom(nextViewport);
+      });
     }
     if (
       useUiStore.getState().view === 'tasks' &&
@@ -105,9 +204,31 @@ export function FlowView() {
     ) {
       setFlowUrlSlug(activeFlow.slug);
     }
+    return () => {
+      if (raf !== null) window.cancelAnimationFrame(raf);
+    };
   }, [activeFlow, hydrated, setFlowUrlSlug]);
 
-  // Keyboard Undo/Redo/Escape inside flow studio
+  // Clamp saved progress panel position if window resizes
+  useEffect(() => {
+    const clampSaved = () => {
+      setProgressPos((cur) => {
+        if (!cur || !stageRef.current) return cur;
+        const rect = stageRef.current.getBoundingClientRect();
+        const boxW = progressBoxRef.current?.offsetWidth ?? PROGRESS_DEFAULT_WIDTH;
+        const boxH = progressBoxRef.current?.offsetHeight ?? PROGRESS_DEFAULT_HEIGHT;
+        const clampedX = Math.max(16, Math.min(rect.width - boxW - 16, cur.x));
+        const clampedY = Math.max(16, Math.min(rect.height - boxH - 16, cur.y));
+        return clampedX === cur.x && clampedY === cur.y
+          ? cur
+          : { x: clampedX, y: clampedY };
+      });
+    };
+    window.addEventListener('resize', clampSaved);
+    return () => window.removeEventListener('resize', clampSaved);
+  }, []);
+
+  // Keyboard Undo / Redo / Escape / Delete
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const ui = useUiStore.getState();
@@ -123,98 +244,171 @@ export function FlowView() {
       ) {
         return;
       }
+
       if (e.key === 'Escape') {
         setConnectingFromId(null);
         setConnectPointer(null);
         setProjectMenuOpen(false);
-        selectNode(null);
+        setAddMenuOpen(false);
+        setAddingAccount(false);
+        setContextMenu(null);
+        setExpandedCardId(null);
+        selectCard(null);
+        selectEdge(null);
         return;
       }
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) redo();
         else undo();
+        return;
+      }
+
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        if (selectedEdgeId) {
+          e.preventDefault();
+          deleteEdge(selectedEdgeId);
+        } else if (selectedCardId) {
+          e.preventDefault();
+          deleteCard(selectedCardId);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [redo, selectNode, undo]);
+  }, [
+    deleteCard,
+    deleteEdge,
+    redo,
+    selectCard,
+    selectEdge,
+    selectedCardId,
+    selectedEdgeId,
+    undo,
+  ]);
 
-  const nodes = useMemo(() => activeFlow?.nodes ?? [], [activeFlow]);
+  const cards = useMemo(() => activeFlow?.cards ?? [], [activeFlow]);
   const edges = useMemo(() => activeFlow?.edges ?? [], [activeFlow]);
 
-  const readinessMap = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof getNodeReadiness>>();
-    for (const node of nodes) {
-      map.set(node.id, getNodeReadiness(node.id, nodes, edges));
-    }
-    return map;
-  }, [nodes, edges]);
-
-  const progress = useMemo(() => getFlowProgress(nodes, edges), [nodes, edges]);
-
-  const selectedNode = useMemo(
-    () => nodes.find((n) => n.id === selectedNodeId) ?? null,
-    [nodes, selectedNodeId]
+  const cardById = useMemo(
+    () => new Map<string, FlowCard>(cards.map((c) => [c.id, c])),
+    [cards]
   );
-  const selectedEdge = useMemo(
-    () => edges.find((e) => e.id === selectedEdgeId) ?? null,
-    [edges, selectedEdgeId]
+
+  // Ordered chain for progress todo list
+  const orderedChain = useMemo(
+    () => orderFlowChain(cards, edges),
+    [cards, edges]
+  );
+
+  const progressItems: RailTocItem[] = useMemo(
+    () =>
+      orderedChain.map(({ card, depth }) => ({
+        id: card.id,
+        label: formatShortTaskLabel(card.task, 34),
+        depth,
+        completed: card.status === 'completed',
+      })),
+    [orderedChain]
+  );
+
+  const activeStepIndex = useMemo(
+    () => getCurrentStepIndex(orderedChain),
+    [orderedChain]
   );
 
   const screenToWorld = useCallback(
     (clientX: number, clientY: number) => {
       const rect = stageRef.current?.getBoundingClientRect();
       if (!rect) return { x: 0, y: 0 };
+      const cur = panZoomRef.current;
       return {
-        x: (clientX - rect.left - panZoom.x) / panZoom.zoom,
-        y: (clientY - rect.top - panZoom.y) / panZoom.zoom,
+        x: (clientX - rect.left - cur.x) / cur.zoom,
+        y: (clientY - rect.top - cur.y) / cur.zoom,
       };
     },
-    [panZoom]
+    []
+  );
+
+  const animatePanTo = useCallback(
+    (next: { x: number; y: number; zoom: number }) => {
+      setAnimatingPan(true);
+      setPanZoom(next);
+      setViewport(next);
+      window.setTimeout(() => setAnimatingPan(false), 320);
+    },
+    [setViewport]
+  );
+
+  const centerOnCard = useCallback(
+    (cardId: string) => {
+      const card = cardById.get(cardId);
+      const el = stageRef.current;
+      if (!card || !el) return;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      const zoom = Math.max(0.78, Math.min(1.05, panZoomRef.current.zoom));
+      const cardH = card.actionable_step ? CARD_MIN_HEIGHT + 52 : CARD_MIN_HEIGHT;
+      const next = {
+        x: Math.round(w * 0.44 - (card.x + CARD_WIDTH / 2) * zoom),
+        y: Math.round(h * 0.34 - (card.y + cardH / 2) * zoom),
+        zoom,
+      };
+      animatePanTo(next);
+      selectCard(cardId);
+    },
+    [animatePanTo, cardById, selectCard]
   );
 
   const fitView = useCallback(() => {
     const el = stageRef.current;
-    if (!el || nodes.length === 0) return;
+    if (!el || cards.length === 0) return;
     const w = el.clientWidth;
     const h = el.clientHeight;
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
-    for (const n of nodes) {
-      minX = Math.min(minX, n.x);
-      minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + NODE_WIDTH);
-      maxY = Math.max(maxY, n.y + ESTIMATED_NODE_HEIGHT);
+    for (const c of cards) {
+      const ch = c.actionable_step ? CARD_MIN_HEIGHT + 56 : CARD_MIN_HEIGHT;
+      minX = Math.min(minX, c.x);
+      minY = Math.min(minY, c.y);
+      maxX = Math.max(maxX, c.x + CARD_WIDTH);
+      maxY = Math.max(maxY, c.y + ch);
     }
-    const contentW = Math.max(260, maxX - minX);
-    const contentH = Math.max(180, maxY - minY);
-    const padX = 72;
+    const contentW = Math.max(360, maxX - minX);
+    const contentH = Math.max(220, maxY - minY);
+    const padX = 76;
     const padY = 96;
     const zoom = Math.min(
-      1.05,
-      Math.max(0.45, Math.min((w - padX * 2) / contentW, (h - padY * 2) / contentH))
+      1.0,
+      Math.max(0.42, Math.min((w - padX * 2) / contentW, (h - padY * 2) / contentH))
     );
     const next = {
       x: Math.round((w - contentW * zoom) / 2 - minX * zoom),
       y: Math.round((h - contentH * zoom) / 2 - minY * zoom),
       zoom,
     };
-    setPanZoom(next);
-    setViewport(next);
-  }, [nodes, setViewport]);
+    animatePanTo(next);
+  }, [animatePanTo, cards]);
 
+  // Stage pointer interactions (pan, card drag, wire connect)
   function handleStagePointerDown(e: React.PointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return;
     setProjectMenuOpen(false);
+    setAddMenuOpen(false);
+    setAddingAccount(false);
+    setContextMenu(null);
+    setExpandedCardId(null);
     if (connectingFromId) {
       setConnectingFromId(null);
       setConnectPointer(null);
       return;
     }
-    selectNode(null);
+    selectCard(null);
+    selectEdge(null);
+    setAnimatingPan(false);
     panSessionRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -234,15 +428,15 @@ export function FlowView() {
       return;
     }
 
-    if (nodeDragRef.current) {
-      const drag = nodeDragRef.current;
+    if (cardDragRef.current) {
+      const drag = cardDragRef.current;
       const dx = (e.clientX - drag.startX) / panZoom.zoom;
       const dy = (e.clientY - drag.startY) / panZoom.zoom;
       if (!drag.moved && Math.hypot(dx, dy) > 4) {
         drag.moved = true;
       }
       if (drag.moved) {
-        moveNode(drag.nodeId, drag.origX + dx, drag.origY + dy, false);
+        moveCard(drag.cardId, drag.origX + dx, drag.origY + dy, false);
       }
       return;
     }
@@ -258,13 +452,21 @@ export function FlowView() {
   }
 
   function handleStagePointerUp(e: React.PointerEvent<HTMLDivElement>) {
-    if (nodeDragRef.current) {
-      nodeDragRef.current = null;
+    if (cardDragRef.current) {
+      const drag = cardDragRef.current;
+      cardDragRef.current = null;
+      if (drag.moved) {
+        commitCardMove(drag.cardId, drag.origX, drag.origY);
+        suppressCardExpandRef.current = true;
+        window.setTimeout(() => {
+          suppressCardExpandRef.current = false;
+        }, 80);
+      }
       return;
     }
     if (panSessionRef.current) {
       panSessionRef.current = null;
-      setViewport(panZoom);
+      setViewport(panZoomRef.current);
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
@@ -272,17 +474,18 @@ export function FlowView() {
   }
 
   function handleWheel(e: React.WheelEvent<HTMLDivElement>) {
-    // Allow pinch-zoom or ctrl+wheel to zoom; regular scroll pans smoothly
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return;
+    setAnimatingPan(false);
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.08 : 0.92;
-      const nextZoom = Math.min(1.5, Math.max(0.4, panZoom.zoom * factor));
+      const factor = e.deltaY < 0 ? 1.07 : 0.93;
+      const cur = panZoomRef.current;
+      const nextZoom = Math.min(1.5, Math.max(0.4, cur.zoom * factor));
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
-      const wx = (mx - panZoom.x) / panZoom.zoom;
-      const wy = (my - panZoom.y) / panZoom.zoom;
+      const wx = (mx - cur.x) / cur.zoom;
+      const wy = (my - cur.y) / cur.zoom;
       const next = {
         x: mx - wx * nextZoom,
         y: my - wy * nextZoom,
@@ -299,16 +502,19 @@ export function FlowView() {
     }
   }
 
-  function handleStartNodeDrag(
-    nodeId: string,
+  function handleStartCardDrag(
+    cardId: string,
     e: React.PointerEvent<HTMLDivElement>
   ) {
     if (e.button !== 0) return;
     e.stopPropagation();
-    const target = nodes.find((n) => n.id === nodeId);
+    setContextMenu(null);
+    setAddMenuOpen(false);
+    setProjectMenuOpen(false);
+    const target = cardById.get(cardId);
     if (!target) return;
-    nodeDragRef.current = {
-      nodeId,
+    cardDragRef.current = {
+      cardId,
       startX: e.clientX,
       startY: e.clientY,
       origX: target.x,
@@ -321,88 +527,147 @@ export function FlowView() {
     sourceId: string,
     e: React.PointerEvent<HTMLButtonElement>
   ) {
+    setContextMenu(null);
     setConnectingFromId(sourceId);
     setConnectPointer(screenToWorld(e.clientX, e.clientY));
   }
 
   function handleCompleteConnect(targetId: string) {
     if (!connectingFromId) return;
-    const edge = connectNodes(connectingFromId, targetId);
+    connectCards(connectingFromId, targetId);
     setConnectingFromId(null);
     setConnectPointer(null);
-    if (edge) {
-      showToast({
-        message: edge.isOutputGate
-          ? 'output gate linked — downstream waits until green'
-          : 'steps connected',
-        durationMs: 2400,
-      });
+  }
+
+  function handleContextMenuCard(
+    cardId: string,
+    e: React.MouseEvent<HTMLDivElement>
+  ) {
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const x = Math.max(12, Math.min(rect.width - 156, e.clientX - rect.left));
+    const y = Math.max(12, Math.min(rect.height - 64, e.clientY - rect.top));
+    setProjectMenuOpen(false);
+    setAddMenuOpen(false);
+    setContextMenu({ cardId, x, y });
+  }
+
+  function handleAddNewCard() {
+    const stage = stageRef.current;
+    let created: FlowCard | null = null;
+    if (cards.length === 0 && stage) {
+      const centerX = (stage.clientWidth / 2 - panZoom.x) / panZoom.zoom - CARD_WIDTH / 2;
+      const centerY = (stage.clientHeight / 2 - panZoom.y) / panZoom.zoom - CARD_MIN_HEIGHT / 2;
+      created = addCard({ x: centerX, y: centerY });
+    } else {
+      created = addCard();
+    }
+    setAddMenuOpen(false);
+    setAddingAccount(false);
+    if (created) {
+      setNewlyCreatedCardId(created.id);
+      // Smoothly bring the newly created card into view
+      const el = stageRef.current;
+      if (el) {
+        const zoom = Math.max(0.78, Math.min(1.0, panZoomRef.current.zoom));
+        animatePanTo({
+          x: Math.round(el.clientWidth * 0.45 - (created.x + CARD_WIDTH / 2) * zoom),
+          y: Math.round(el.clientHeight * 0.46 - (created.y + CARD_MIN_HEIGHT / 2) * zoom),
+          zoom,
+        });
+      }
     }
   }
 
-  function handleHandoff(nodeId: string, origin: { x: number; y: number }) {
-    setNodeStatus(nodeId, 'handed_off', origin);
-    const node = nodes.find((n) => n.id === nodeId);
-    showToast({
-      message: `handed off "${node?.title ?? 'task'}"`,
-      durationMs: 2200,
-    });
-  }
-
-  function handleToggleDone(nodeId: string, origin: { x: number; y: number }) {
-    const node = nodes.find((n) => n.id === nodeId);
-    if (!node) return;
-    const nextStatus = node.status === 'done' ? 'idle' : 'done';
-    const res = setNodeStatus(nodeId, nextStatus, origin);
-    if (res.flowCompleted) {
-      showToast({
-        message: `flow "${activeFlow?.name}" 100% green`,
-        durationMs: 3200,
-      });
-    } else if (res.unlockedIds.length > 0) {
-      showToast({
-        message: `output delivered · unlocked ${res.unlockedIds.length} downstream ${res.unlockedIds.length === 1 ? 'agent' : 'agents'}`,
-        durationMs: 2800,
-      });
+  function handleCreateAccount(e: React.FormEvent) {
+    e.preventDefault();
+    const added = addAccount(accountDraft);
+    if (added) {
+      setAccountDraft('');
+      setAddingAccount(false);
+      setAddMenuOpen(false);
     }
   }
 
-  function handleQuickSpawn(sourceId: string, kind: FlowNodeKind) {
-    addNode(kind, { connectFromId: sourceId });
-  }
+  // Draggable Progress List handlers
+  function handleProgressPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const stage = stageRef.current;
+    const box = progressBoxRef.current;
+    if (!stage || !box) return;
+    const stageRect = stage.getBoundingClientRect();
+    const boxRect = box.getBoundingClientRect();
 
-  function handleCreateNodeFromDock(kind: FlowNodeKind) {
-    const el = stageRef.current;
-    if (!el) {
-      addNode(kind);
-      return;
-    }
-    const center = {
-      x: (el.clientWidth / 2 - panZoom.x) / panZoom.zoom - NODE_WIDTH / 2,
-      y: (el.clientHeight / 2 - panZoom.y) / panZoom.zoom - 76,
+    progressDragRef.current = {
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: boxRect.left - stageRect.left,
+      origY: boxRect.top - stageRect.top,
+      moved: false,
     };
-    const stagger = ((nodes.length % 5) - 2) * 18;
-    addNode(kind, {
-      x: center.x + stagger,
-      y: center.y + stagger,
-    });
-  }
 
-  const nodeById = useMemo(
-    () => new Map<string, FlowNode>(nodes.map((n) => [n.id, n])),
-    [nodes]
-  );
+    const onMove = (ev: PointerEvent) => {
+      const drag = progressDragRef.current;
+      const st = stageRef.current;
+      const bx = progressBoxRef.current;
+      if (!drag || !st || !bx) return;
+      const dx = ev.clientX - drag.startClientX;
+      const dy = ev.clientY - drag.startClientY;
+      if (!drag.moved && Math.hypot(dx, dy) > 5) {
+        drag.moved = true;
+      }
+      if (!drag.moved) return;
+
+      const sRect = st.getBoundingClientRect();
+      const nx = Math.max(16, Math.min(sRect.width - bx.offsetWidth - 16, drag.origX + dx));
+      const ny = Math.max(16, Math.min(sRect.height - bx.offsetHeight - 16, drag.origY + dy));
+      setProgressPos({ x: Math.round(nx), y: Math.round(ny) });
+    };
+
+    const onUp = () => {
+      const drag = progressDragRef.current;
+      progressDragRef.current = null;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+
+      if (drag?.moved) {
+        suppressProgressClickRef.current = true;
+        window.setTimeout(() => {
+          suppressProgressClickRef.current = false;
+        }, 60);
+        setProgressPos((latest) => {
+          if (latest) saveProgressPos(latest);
+          return latest;
+        });
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
 
   const connectingSource = connectingFromId
-    ? nodeById.get(connectingFromId) ?? null
+    ? cardById.get(connectingFromId) ?? null
     : null;
+
+  const contextCard = contextMenu ? cardById.get(contextMenu.cardId) ?? null : null;
+  const canCompleteContextCard = contextCard
+    ? canCompleteCard(contextCard.id, cards, edges)
+    : false;
 
   return (
     <div
       data-testid="flow-studio-root"
-      className="relative h-full w-full overflow-clip bg-[var(--window)] select-none"
+      className="relative h-full w-full overflow-clip select-none"
+      style={{
+        background:
+          'radial-gradient(ellipse 85% 70% at 50% 18%, #F7F7F9 0%, #F1F1F3 62%, #ECECEF 100%)',
+      }}
     >
-      {/* Dedicated Infinite Canvas Stage (overflow-clip prevents programmatic scroll hijacking of HUD) */}
+      {/* Infinite Canvas Stage */}
       <div
         ref={stageRef}
         data-testid="flow-stage"
@@ -410,102 +675,57 @@ export function FlowView() {
         onPointerMove={handleStagePointerMove}
         onPointerUp={handleStagePointerUp}
         onWheel={handleWheel}
-        className="absolute inset-0 overflow-clip"
-        style={{
-          backgroundImage:
-            'radial-gradient(circle, var(--hairline) 1.2px, transparent 1.2px)',
-          backgroundSize: `${Math.round(26 * panZoom.zoom)}px ${Math.round(26 * panZoom.zoom)}px`,
-          backgroundPosition: `${Math.round(panZoom.x)}px ${Math.round(panZoom.y)}px`,
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setContextMenu(null);
         }}
+        className="absolute inset-0 overflow-clip"
       >
-        {/* Infinite Pan/Zoom World Layer */}
+        {/* Pan / Zoom World Layer */}
         <div
-          className="absolute inset-0 origin-top-left"
+          className={`absolute inset-0 origin-top-left ${
+            animatingPan && !reduced
+              ? 'transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]'
+              : ''
+          }`}
           style={{
             transform: `translate3d(${panZoom.x}px, ${panZoom.y}px, 0) scale(${panZoom.zoom})`,
           }}
         >
-          {/* SVG Edges Layer */}
+          {/* Clean, Label-Free One-Way Wires */}
           <svg
             className="pointer-events-none absolute top-0 left-0 overflow-visible"
             width="1"
             height="1"
           >
-            <defs>
-              <marker
-                id="flow-arrow-muted"
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 1 2 L 9 5 L 1 8 z" fill="var(--text-3)" />
-              </marker>
-              <marker
-                id="flow-arrow-green"
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 1 2 L 9 5 L 1 8 z" fill="#10B981" />
-              </marker>
-              <marker
-                id="flow-arrow-amber"
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto-start-reverse"
-              >
-                <path d="M 1 2 L 9 5 L 1 8 z" fill="#F59E0B" />
-              </marker>
-            </defs>
-
             {edges.map((edge) => {
-              const src = nodeById.get(edge.source);
-              const tgt = nodeById.get(edge.target);
+              const src = cardById.get(edge.source);
+              const tgt = cardById.get(edge.target);
               if (!src || !tgt) return null;
 
-              const x1 = src.x + NODE_WIDTH;
-              const y1 = src.y + 74;
+              const srcWidth =
+                expandedCardId === src.id && shouldCardWidenOnExpand(src.task)
+                  ? CARD_EXPANDED_WIDTH
+                  : CARD_WIDTH;
+              const x1 = src.x + srcWidth;
+              const y1 = src.y + 96;
               const x2 = tgt.x;
-              const y2 = tgt.y + 74;
+              const y2 = tgt.y + 96;
               const d = bezierPath(x1, y1, x2, y2);
 
-              const srcDone = src.status === 'done';
-              const srcHanded = src.status === 'handed_off';
-              const isGatePending =
-                (src.kind === 'output' || edge.isOutputGate) && !srcDone;
+              const srcCompleted = src.status === 'completed';
               const isSelected = selectedEdgeId === edge.id;
-
               const stroke = isSelected
-                ? 'var(--accent)'
-                : srcDone
-                  ? '#10B981'
-                  : isGatePending
-                    ? '#F59E0B'
-                    : srcHanded
-                      ? 'var(--accent)'
-                      : 'var(--text-3)';
-
-              const marker = srcDone
-                ? 'url(#flow-arrow-green)'
-                : isGatePending
-                  ? 'url(#flow-arrow-amber)'
-                  : 'url(#flow-arrow-muted)';
+                ? '#1A1A1C'
+                : srcCompleted
+                  ? '#5FB685'
+                  : '#CACAD2';
 
               const midX = (x1 + x2) / 2;
               const midY = (y1 + y2) / 2;
 
               return (
                 <g key={edge.id} className="pointer-events-auto">
-                  {/* Invisible wide hit-path for easy edge selection */}
                   <path
                     d={d}
                     fill="none"
@@ -514,144 +734,156 @@ export function FlowView() {
                     className="cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
-                      selectEdge(edge.id);
+                      setContextMenu(null);
+                      selectEdge(isSelected ? null : edge.id);
                     }}
                   />
-                  {/* Soft glow behind completed or handed-off conduits */}
-                  {(srcDone || srcHanded) && (
-                    <path
-                      d={d}
-                      fill="none"
-                      stroke={stroke}
-                      strokeWidth={5}
-                      strokeOpacity={0.16}
-                    />
-                  )}
-                  {/* Primary conduit */}
                   <path
                     d={d}
                     fill="none"
                     stroke={stroke}
-                    strokeWidth={isSelected ? 2.4 : srcDone ? 2.1 : 1.65}
-                    strokeDasharray={
-                      isGatePending
-                        ? '5 5'
-                        : srcHanded
-                          ? '7 5'
-                          : undefined
-                    }
-                    markerEnd={marker}
-                    className={
-                      srcHanded && !reduced ? 'flow-edge-pulse' : undefined
-                    }
+                    strokeWidth={isSelected ? 2.1 : 1.65}
+                    strokeLinecap="round"
+                    className="transition-colors duration-200"
+                  />
+                  {/* Quiet terminal dot at target edge */}
+                  <circle
+                    cx={x2}
+                    cy={y2}
+                    r={2.5}
+                    fill={stroke}
+                    className="transition-colors duration-200"
                   />
 
-                  {/* Optional Branch Label Pill */}
-                  {edge.label && (
+                  {/* Minimal disconnect button only when wire is selected */}
+                  {isSelected && (
                     <g
                       transform={`translate(${midX}, ${midY})`}
                       className="cursor-pointer"
                       onClick={(e) => {
                         e.stopPropagation();
-                        selectEdge(edge.id);
+                        deleteEdge(edge.id);
                       }}
                     >
-                      <rect
-                        x={-Math.max(44, edge.label.length * 3.8 + 14)}
-                        y={-12}
-                        width={Math.max(88, edge.label.length * 7.6 + 28)}
-                        height={24}
-                        rx={12}
-                        fill="var(--row)"
-                        stroke={isSelected ? 'var(--accent)' : 'var(--hairline)'}
+                      <circle
+                        r={11}
+                        fill="#FFFFFF"
+                        stroke="rgba(26,26,28,0.12)"
                         strokeWidth={1}
                       />
-                      <text
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fill="var(--text-1)"
-                        fontSize="11"
-                        fontFamily="var(--font-mono)"
-                      >
-                        {edge.label}
-                      </text>
+                      <path
+                        d="M-3.5 -3.5L3.5 3.5M3.5 -3.5L-3.5 3.5"
+                        stroke="#6B6B72"
+                        strokeWidth={1.5}
+                        strokeLinecap="round"
+                      />
                     </g>
                   )}
                 </g>
               );
             })}
 
-            {/* Live rubber-band cable when dragging/connecting from a port */}
+            {/* Live rubber-band wire while connecting */}
             {connectingSource && connectPointer && (
               <path
                 d={bezierPath(
-                  connectingSource.x + NODE_WIDTH,
-                  connectingSource.y + 74,
+                  connectingSource.x + CARD_WIDTH,
+                  connectingSource.y + 96,
                   connectPointer.x,
                   connectPointer.y
                 )}
                 fill="none"
-                stroke="var(--accent)"
-                strokeWidth={2}
-                strokeDasharray="6 4"
+                stroke="#6B6B72"
+                strokeWidth={1.75}
+                strokeDasharray="4 4"
+                strokeLinecap="round"
               />
             )}
           </svg>
 
-          {/* Nodes Layer */}
-          {nodes.map((node) => {
-            const readiness = readinessMap.get(node.id) ?? {
-              state: 'ready' as const,
-              blockedByOutputs: [],
-              waitingUpstream: [],
-              gatesClear: true,
-            };
-            return (
-              <FlowNodeCard
-                key={node.id}
-                node={node}
-                readiness={readiness}
-                selected={selectedNodeId === node.id}
-                recentlyUnlocked={recentlyUnlockedIds.includes(node.id)}
-                isConnectingFrom={connectingFromId === node.id}
-                canReceiveConnection={
-                  Boolean(connectingFromId) && connectingFromId !== node.id
+          {/* Cards Layer */}
+          {cards.map((card) => (
+            <FlowNodeCard
+              key={card.id}
+              card={card}
+              accounts={accounts}
+              selected={selectedCardId === card.id}
+              expanded={expandedCardId === card.id}
+              canComplete={canCompleteCard(card.id, cards, edges)}
+              autoFocusTask={newlyCreatedCardId === card.id}
+              isConnectingFrom={connectingFromId === card.id}
+              canReceiveConnection={
+                Boolean(connectingFromId) && connectingFromId !== card.id
+              }
+              onSelect={(id) => {
+                setContextMenu(null);
+                if (newlyCreatedCardId && newlyCreatedCardId !== id) {
+                  setNewlyCreatedCardId(null);
                 }
-                onSelect={selectNode}
-                onStartDrag={handleStartNodeDrag}
-                onStartConnect={handleStartConnect}
-                onCompleteConnect={handleCompleteConnect}
-                onHandoff={handleHandoff}
-                onToggleDone={handleToggleDone}
-                onQuickSpawn={handleQuickSpawn}
-              />
-            );
-          })}
+                selectCard(id);
+              }}
+              onToggleExpand={(id) => {
+                if (suppressCardExpandRef.current) return;
+                setExpandedCardId((cur) => (cur === id ? null : id));
+              }}
+              onExpandCard={(id) => {
+                setExpandedCardId(id);
+              }}
+              onStartDrag={handleStartCardDrag}
+              onStartConnect={handleStartConnect}
+              onCompleteConnect={handleCompleteConnect}
+              onContextMenuCard={handleContextMenuCard}
+              onUpdateCard={updateCard}
+              onSetStatus={setCardStatus}
+              onToggleType={toggleCardType}
+              onSetOutput={setCardOutput}
+              onAddAccount={addAccount}
+              onAddSubStep={addCardStep}
+              onUpdateSubStep={updateCardStep}
+              onCycleSubStepStatus={cycleCardStepStatus}
+              onDeleteSubStep={deleteCardStep}
+            />
+          ))}
         </div>
       </div>
 
-      {/* Top Floating Bar: Project Flow Switcher + Minimal Progress Readout + Fit */}
+      {/* Top-Left: Quiet Pipeline Switcher (preserved, zero counts) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-none absolute inset-x-4 top-4 z-20 flex items-center justify-between gap-3"
+        className="pointer-events-none absolute inset-x-5 top-5 z-20 flex items-center justify-between"
       >
-        {/* Left: Project Switcher Pill */}
         <div className="pointer-events-auto relative">
           <button
             type="button"
-            aria-label="switch project flow"
+            aria-label="switch pipeline"
             aria-expanded={projectMenuOpen}
             data-testid="flow-project-switcher"
-            onClick={() => setProjectMenuOpen((v) => !v)}
-            className="glass flex h-9 cursor-pointer items-center gap-2 rounded-full px-3.5 text-[13px] font-medium text-[var(--text-1)] transition-colors hover:border-[var(--accent)]/60"
+            onClick={() => {
+              setContextMenu(null);
+              setAddMenuOpen(false);
+              setProjectMenuOpen((v) => !v);
+            }}
+            className="flex h-9 cursor-pointer items-center gap-2 rounded-full bg-white/95 px-4 text-[#1A1A1C] shadow-[0_8px_24px_-10px_rgba(18,18,24,0.12),0_1px_3px_rgba(18,18,24,0.04)] ring-1 ring-[#1A1A1C]/[0.05] backdrop-blur-md transition-shadow hover:shadow-[0_10px_28px_-10px_rgba(18,18,24,0.16)]"
           >
-            <span className="h-2 w-2 rounded-full bg-emerald-400" />
-            <span className="font-display text-[17px] leading-none font-medium">
+            <span className="font-display text-[17px] leading-none font-medium text-[#1A1A1C]">
               {activeFlow?.name ?? 'flow'}
             </span>
-            <span className="font-mono text-[10px] text-[var(--text-3)]">
-              ▾
-            </span>
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 12 12"
+              fill="none"
+              aria-hidden="true"
+              className="text-[#8E8E96]"
+            >
+              <path
+                d="M3 4.5L6 7.5L9 4.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
 
           <AnimatePresence>
@@ -660,26 +892,20 @@ export function FlowView() {
                 initial={reduced ? { opacity: 0 } : { opacity: 0, y: -6, scale: 0.98 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={reduced ? { opacity: 0 } : { opacity: 0, y: -6, scale: 0.98 }}
-                transition={{ duration: 0.15 }}
-                className="glass-strong absolute top-11 left-0 z-40 w-[264px] rounded-[20px] p-2"
+                transition={{ duration: 0.14 }}
+                className="absolute top-11 left-0 z-40 w-[248px] rounded-[18px] bg-white p-2 shadow-[0_18px_44px_-14px_rgba(18,18,24,0.18),0_2px_8px_-2px_rgba(18,18,24,0.05)] ring-1 ring-[#1A1A1C]/[0.05]"
               >
-                <div className="px-2.5 py-1.5">
-                  <span className="mono-label text-[var(--text-3)]">
-                    project flows
-                  </span>
-                </div>
                 <div className="flex flex-col gap-0.5">
                   {flows.map((flow) => {
                     const isActive = flow.id === activeFlow?.id;
                     const isRenaming = renamingFlowId === flow.id;
-                    const fProgress = getFlowProgress(flow.nodes, flow.edges);
                     return (
                       <div
                         key={flow.id}
-                        className={`group flex items-center gap-1.5 rounded-xl px-2.5 py-2 transition-colors ${
+                        className={`group flex items-center gap-1.5 rounded-[12px] px-2.5 py-2 transition-colors ${
                           isActive
-                            ? 'bg-[var(--accent-soft)] text-[var(--text-1)]'
-                            : 'text-[var(--text-2)] hover:bg-[var(--row-hover)] hover:text-[var(--text-1)]'
+                            ? 'bg-[#EFEFF2] text-[#1A1A1C]'
+                            : 'text-[#6B6B72] hover:bg-[#F5F5F7] hover:text-[#1A1A1C]'
                         }`}
                       >
                         {isRenaming ? (
@@ -700,7 +926,7 @@ export function FlowView() {
                                 renameFlow(flow.id, renameDraft);
                                 setRenamingFlowId(null);
                               }}
-                              className="h-6 min-w-0 flex-1 rounded bg-[var(--window)] px-1.5 text-[12.5px] text-[var(--text-1)]"
+                              className="h-6 min-w-0 flex-1 rounded-[7px] bg-white px-2 text-[13px] text-[#1A1A1C] ring-1 ring-black/[0.08]"
                             />
                           </form>
                         ) : (
@@ -710,50 +936,55 @@ export function FlowView() {
                               setActiveFlow(flow.id);
                               setProjectMenuOpen(false);
                             }}
-                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-left"
+                            className="flex min-w-0 flex-1 cursor-pointer items-center text-left"
                           >
-                            <span className="truncate text-[13px] font-medium">
+                            <span className="truncate text-[13.5px] font-medium">
                               {flow.name}
-                            </span>
-                            <span className="tnum shrink-0 font-mono text-[10.5px] text-[var(--text-3)]">
-                              {fProgress.done}/{fProgress.total}
                             </span>
                           </button>
                         )}
                         {!isRenaming && (
-                          <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                          <div className="flex items-center gap-0.5">
                             <button
                               type="button"
-                              title="rename flow"
                               aria-label={`rename ${flow.name}`}
                               onClick={() => {
                                 setRenamingFlowId(flow.id);
                                 setRenameDraft(flow.name);
                               }}
-                              className="cursor-pointer rounded px-1 font-mono text-[10px] text-[var(--text-3)] hover:text-[var(--text-1)]"
+                              className="cursor-pointer rounded p-1 text-[11px] text-[#8E8E96] opacity-0 transition-opacity group-hover:opacity-100 hover:text-[#1A1A1C]"
                             >
                               ✎
                             </button>
                             <button
                               type="button"
-                              title="duplicate flow"
                               aria-label={`duplicate ${flow.name}`}
                               onClick={() => duplicateFlow(flow.id)}
-                              className="cursor-pointer rounded px-1 font-mono text-[10px] text-[var(--text-3)] hover:text-[var(--text-1)]"
+                              className="cursor-pointer rounded p-1 text-[11px] text-[#8E8E96] opacity-0 transition-opacity group-hover:opacity-100 hover:text-[#1A1A1C]"
                             >
                               ⧉
                             </button>
-                            {flows.length > 1 && (
-                              <button
-                                type="button"
-                                title="delete flow"
-                                aria-label={`delete ${flow.name}`}
-                                onClick={() => deleteFlow(flow.id)}
-                                className="cursor-pointer rounded px-1 font-mono text-[10px] text-[var(--text-3)] hover:text-red-400"
-                              >
-                                ✕
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              aria-label={`delete ${flow.name}`}
+                              data-testid={`flow-delete-${flow.id}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                deleteFlow(flow.id);
+                                setExpandedCardId(null);
+                              }}
+                              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[7px] text-[#9A9AA4] transition-colors hover:bg-[#FEE2E2]/70 hover:text-[#DC2626]"
+                            >
+                              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                                <path
+                                  d="M3.2 4.5H12.8M6.2 4.5V3.4C6.2 3 6.5 2.7 6.9 2.7H9.1C9.5 2.7 9.8 3 9.8 3.4V4.5M4.5 4.5L5.1 12.6C5.15 13.1 5.55 13.5 6.05 13.5H9.95C10.45 13.5 10.85 13.1 10.9 12.6L11.5 4.5"
+                                  stroke="currentColor"
+                                  strokeWidth="1.35"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                />
+                              </svg>
+                            </button>
                           </div>
                         )}
                       </div>
@@ -761,34 +992,30 @@ export function FlowView() {
                   })}
                 </div>
 
-                <div className="mt-2 border-t border-[var(--hairline)] pt-2">
+                <div className="mt-2 border-t border-black/[0.06] pt-2">
                   {creatingFlow ? (
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
-                        const created = createFlow(newFlowName || 'new project');
+                        createFlow(newFlowName || 'new pipeline');
                         setNewFlowName('');
                         setCreatingFlow(false);
                         setProjectMenuOpen(false);
-                        showToast({
-                          message: `created flow "${created.name}"`,
-                          durationMs: 2200,
-                        });
                       }}
-                      className="flex gap-1.5 px-1"
+                      className="flex gap-1.5"
                     >
                       <input
                         autoFocus
                         type="text"
-                        aria-label="new flow name"
-                        placeholder="project flow name..."
+                        aria-label="new pipeline name"
+                        placeholder="name..."
                         value={newFlowName}
                         onChange={(e) => setNewFlowName(e.target.value)}
-                        className="h-8 min-w-0 flex-1 rounded-xl border border-[var(--hairline)] bg-[var(--row)] px-2.5 text-[12.5px] text-[var(--text-1)] placeholder:text-[var(--text-3)]"
+                        className="h-8 min-w-0 flex-1 rounded-[10px] bg-[#F3F3F6] px-2.5 text-[13px] text-[#1A1A1C] placeholder:text-[#8E8E96]"
                       />
                       <button
                         type="submit"
-                        className="h-8 cursor-pointer rounded-xl bg-[var(--island)] px-2.5 text-[11.5px] font-medium text-[var(--on-island)]"
+                        className="h-8 cursor-pointer rounded-[10px] bg-[#1A1A1C] px-3 text-[12px] font-medium text-white"
                       >
                         add
                       </button>
@@ -798,10 +1025,10 @@ export function FlowView() {
                       type="button"
                       data-testid="flow-new-project-btn"
                       onClick={() => setCreatingFlow(true)}
-                      className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--row)] text-[12.5px] font-medium text-[var(--text-1)] transition-colors hover:bg-[var(--row-hover)]"
+                      className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[11px] bg-[#F3F3F6] text-[13px] font-medium text-[#1A1A1C] transition-colors hover:bg-[#EAEAEF]"
                     >
                       <span>+</span>
-                      <span>new project flow</span>
+                      <span>new pipeline</span>
                     </button>
                   )}
                 </div>
@@ -810,96 +1037,263 @@ export function FlowView() {
           </AnimatePresence>
         </div>
 
-        {/* Right: Minimal Progress & Fit Controls */}
-        <div className="pointer-events-auto flex items-center gap-2">
-          <div className="glass hidden h-9 items-center gap-3 rounded-full px-3.5 sm:flex">
-            <span className="tnum font-mono text-[11px] text-emerald-400">
-              {progress.done}/{progress.total} green
-            </span>
-            {progress.handedOff > 0 && (
-              <span className="tnum font-mono text-[11px] text-[var(--accent)]">
-                {progress.handedOff} active
-              </span>
-            )}
-            {progress.blocked > 0 && (
-              <span className="tnum font-mono text-[11px] text-amber-400">
-                {progress.blocked} gated
-              </span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            aria-label="fit flow to view"
-            title="fit workflow to screen"
-            onClick={fitView}
-            className="glass flex h-9 cursor-pointer items-center gap-1.5 rounded-full px-3 font-mono text-[11px] text-[var(--text-2)] transition-colors hover:text-[var(--text-1)]"
-          >
-            <span>fit</span>
-            <span className="tnum text-[var(--text-3)]">
-              {Math.round(panZoom.zoom * 100)}%
-            </span>
-          </button>
-        </div>
+        {/* Quiet icon-only fit-to-view button (zero counts or text clutter) */}
+        <button
+          type="button"
+          aria-label="fit flow to view"
+          onClick={fitView}
+          className="pointer-events-auto flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-white/95 text-[#6B6B72] shadow-[0_8px_24px_-10px_rgba(18,18,24,0.12),0_1px_3px_rgba(18,18,24,0.04)] ring-1 ring-[#1A1A1C]/[0.05] backdrop-blur-md transition-colors hover:text-[#1A1A1C]"
+        >
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M2.5 5.5V3.5C2.5 2.95 2.95 2.5 3.5 2.5H5.5M10.5 2.5H12.5C13.05 2.5 13.5 2.95 13.5 3.5V5.5M13.5 10.5V12.5C13.5 13.05 13.05 13.5 12.5 13.5H10.5M5.5 13.5H3.5C2.95 13.5 2.5 13.05 2.5 12.5V10.5"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
+          </svg>
+        </button>
       </div>
 
-      {/* Connecting Mode Hint */}
-      {connectingFromId && (
-        <div className="pointer-events-none absolute top-16 left-1/2 z-20 -translate-x-1/2 rounded-full border border-[var(--accent)]/50 bg-[var(--glass-strong)] px-3.5 py-1 font-mono text-[11px] text-[var(--text-1)]">
-          click any block to connect · esc to cancel
-        </div>
-      )}
-
-      {/* Contextual Right Inspector Drawer */}
+      {/* Right-Click Status Popover: EXACTLY TWO ICONS (green tick + red cross), NO WORDS */}
       <AnimatePresence>
-        {(selectedNode || selectedEdge) && (
-          <FlowInspector
-            node={selectedNode}
-            edge={selectedEdge}
-            onClose={() => {
-              selectNode(null);
-              selectEdge(null);
-            }}
-            onQuickSpawn={handleQuickSpawn}
-          />
+        {contextMenu && contextCard && (
+          <motion.div
+            key={`ctx-${contextMenu.cardId}`}
+            role="menu"
+            aria-label="card status"
+            data-testid="flow-status-context-menu"
+            initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
+            transition={{ duration: 0.12 }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            className="absolute z-40 flex items-center gap-1.5 rounded-full bg-white p-1.5 shadow-[0_16px_38px_-10px_rgba(18,18,24,0.2),0_2px_8px_-2px_rgba(18,18,24,0.06)] ring-1 ring-[#1A1A1C]/[0.06]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              aria-label="mark complete"
+              aria-disabled={!canCompleteContextCard}
+              disabled={!canCompleteContextCard}
+              data-testid="status-mark-complete"
+              onClick={() => {
+                if (!canCompleteContextCard) return;
+                setCardStatus(contextCard.id, 'completed');
+                setContextMenu(null);
+              }}
+              className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
+                canCompleteContextCard
+                  ? 'cursor-pointer text-[#229A58] hover:bg-[#229A58]/10'
+                  : 'cursor-not-allowed text-[#229A58]/30'
+              }`}
+            >
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path
+                  d="M4.2 10.4L8.1 14.3L15.8 6.1"
+                  stroke="currentColor"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              aria-label="mark incomplete"
+              data-testid="status-mark-incomplete"
+              onClick={() => {
+                setCardStatus(contextCard.id, 'incomplete');
+                setContextMenu(null);
+              }}
+              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-[#D94A4A] transition-colors hover:bg-[#D94A4A]/10"
+            >
+              <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path
+                  d="M5.5 5.5L14.5 14.5M14.5 5.5L5.5 14.5"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+
+            <span aria-hidden="true" className="mx-0.5 h-5 w-px bg-[#1A1A1C]/[0.08]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              aria-label="delete card"
+              data-testid="status-delete-card"
+              onClick={() => {
+                if (expandedCardId === contextCard.id) {
+                  setExpandedCardId(null);
+                }
+                deleteCard(contextCard.id);
+                setContextMenu(null);
+              }}
+              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-[#7A7A84] transition-colors hover:bg-[#D94A4A]/10 hover:text-[#D94A4A]"
+            >
+              <svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path
+                  d="M3.5 5H14.5M6.8 5V3.8C6.8 3.35 7.15 3 7.6 3H10.4C10.85 3 11.2 3.35 11.2 3.8V5M5 5L5.7 14C5.76 14.58 6.24 15 6.82 15H11.18C11.76 15 12.24 14.58 12.3 14L13 5"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Bottom Floating Creator Dock */}
+      {/* Borderless, Larger Draggable RailToc directly on the canvas (no white card wrapper) */}
+      {progressItems.length > 0 && (
+        <div
+          ref={progressBoxRef}
+          data-testid="flow-progress-draggable"
+          onPointerDown={handleProgressPointerDown}
+          style={
+            progressPos
+              ? { left: progressPos.x, top: progressPos.y }
+              : { right: 32, bottom: 72 }
+          }
+          className="absolute z-20 cursor-grab active:cursor-grabbing"
+        >
+          <RailToc
+            items={progressItems}
+            activeIndex={activeStepIndex}
+            title={activeFlow?.name ?? 'On this page'}
+            onSelectItem={(id) => {
+              if (suppressProgressClickRef.current) return;
+              centerOnCard(id);
+            }}
+          />
+        </div>
+      )}
+
+      {/* Single Bottom-Right "+" Button & Menu (Add card + Add account) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-none absolute inset-x-2 bottom-4 z-20 flex justify-center sm:inset-x-4"
+        className="absolute right-6 bottom-6 z-30 flex flex-col items-end"
       >
-        <div className="glass-strong pointer-events-auto flex max-w-full items-center gap-0.5 overflow-x-auto rounded-full p-1 sm:gap-1 sm:p-1.5">
-          {(
-            [
-              { kind: 'agent', label: 'agent', dot: '#D97757' },
-              { kind: 'output', label: 'output', dot: '#F59E0B' },
-              { kind: 'brain', label: 'brain', dot: '#818CF8' },
-              { kind: 'manual', label: 'manual', dot: '#60A5FA' },
-              { kind: 'decision', label: 'branch', dot: '#E879F9' },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.kind}
-              type="button"
-              data-testid={`flow-add-${item.kind}`}
-              onClick={() => handleCreateNodeFromDock(item.kind)}
-              className="flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full px-2 text-[11px] font-medium text-[var(--text-2)] transition-colors hover:bg-[var(--row-hover)] hover:text-[var(--text-1)] sm:gap-1.5 sm:px-3 sm:text-[12px]"
+        <AnimatePresence>
+          {addMenuOpen && (
+            <motion.div
+              data-testid="flow-add-menu"
+              initial={reduced ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={reduced ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.96 }}
+              transition={{ duration: 0.14 }}
+              className="mb-2.5 w-[188px] rounded-[18px] bg-white p-1.5 shadow-[0_18px_44px_-14px_rgba(18,18,24,0.18),0_2px_8px_-2px_rgba(18,18,24,0.05)] ring-1 ring-[#1A1A1C]/[0.05]"
             >
-              <span
-                aria-hidden="true"
-                className="h-2 w-2 shrink-0 rounded-full"
-                style={{ backgroundColor: item.dot }}
-              />
-              <span>+{item.label}</span>
-            </button>
-          ))}
-        </div>
-      </div>
+              <button
+                type="button"
+                data-testid="flow-menu-add-card"
+                onClick={handleAddNewCard}
+                className="flex w-full cursor-pointer items-center gap-2.5 rounded-[12px] px-3 py-2 text-left text-[13.5px] font-medium text-[#1A1A1C] transition-colors hover:bg-[#F3F3F6]"
+              >
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="text-[#6B6B72]">
+                  <rect x="2.2" y="3" width="11.6" height="10" rx="2.5" stroke="currentColor" strokeWidth="1.4" />
+                  <path d="M8 6V10M6 8H10" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                </svg>
+                <span>Add card</span>
+              </button>
 
-      {/* Iridescent Ripple & Confetti FX Overlay */}
-      <FlowFxLayer />
+              {addingAccount ? (
+                <form
+                  onSubmit={handleCreateAccount}
+                  className="mt-1 flex items-center gap-1.5 px-1 pb-1"
+                >
+                  <input
+                    autoFocus
+                    type="text"
+                    aria-label="account name"
+                    data-testid="flow-add-account-input"
+                    value={accountDraft}
+                    onChange={(e) =>
+                      setAccountDraft(e.target.value.replace(/\s+/g, ''))
+                    }
+                    placeholder="one-word name"
+                    className="h-8 min-w-0 flex-1 rounded-[10px] bg-[#F3F3F6] px-2.5 text-[13px] text-[#1A1A1C] placeholder:text-[#8E8E96]"
+                  />
+                  <button
+                    type="submit"
+                    data-testid="flow-add-account-submit"
+                    className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[10px] bg-[#1A1A1C] text-white transition-opacity hover:opacity-90"
+                    aria-label="save account"
+                  >
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path
+                        d="M3.2 8.4L6.4 11.6L12.8 4.8"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="flow-menu-add-account"
+                  onClick={() => setAddingAccount(true)}
+                  className="flex w-full cursor-pointer items-center gap-2.5 rounded-[12px] px-3 py-2 text-left text-[13.5px] font-medium text-[#1A1A1C] transition-colors hover:bg-[#F3F3F6]"
+                >
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="text-[#6B6B72]">
+                    <circle cx="8" cy="5.5" r="2.4" stroke="currentColor" strokeWidth="1.4" />
+                    <path
+                      d="M3.4 13.2C4.1 10.9 5.8 9.8 8 9.8C10.2 9.8 11.9 10.9 12.6 13.2"
+                      stroke="currentColor"
+                      strokeWidth="1.4"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                  <span>Add account</span>
+                </button>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <button
+          type="button"
+          aria-label="add to flow"
+          aria-expanded={addMenuOpen}
+          data-testid="flow-add-button"
+          onClick={() => {
+            setContextMenu(null);
+            setProjectMenuOpen(false);
+            setAddingAccount(false);
+            setAddMenuOpen((v) => !v);
+          }}
+          className="flex h-12 w-12 cursor-pointer items-center justify-center rounded-full bg-white text-[#1A1A1C] shadow-[0_12px_30px_-10px_rgba(18,18,24,0.18),0_2px_8px_-2px_rgba(18,18,24,0.06)] ring-1 ring-[#1A1A1C]/[0.05] transition-transform duration-150 hover:scale-[1.03] active:scale-[0.97]"
+        >
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 20 20"
+            fill="none"
+            aria-hidden="true"
+            className={`transition-transform duration-200 ${
+              addMenuOpen ? 'rotate-45' : 'rotate-0'
+            }`}
+          >
+            <path
+              d="M10 4.2V15.8M4.2 10H15.8"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+            />
+          </svg>
+        </button>
+      </div>
     </div>
   );
 }

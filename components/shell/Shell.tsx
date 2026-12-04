@@ -84,6 +84,25 @@ export function Shell({ initial }: ShellProps) {
 
   // Boot URL sync, write queue setup, online/offline, tab visibility, system theme, and local cache fallback
   useEffect(() => {
+    const initialView: ViewMode =
+      initial.initialRouteView ?? initial.settings.lastView ?? 'tasks';
+    const initialTasksTab: TasksSubView = initial.initialTasksTab ?? 'todo';
+    const curUi = useUiStore.getState();
+    if (
+      curUi.view !== initialView ||
+      curUi.tasksTab !== initialTasksTab ||
+      curUi.flowSlug !== (initial.initialFlowSlug ?? null)
+    ) {
+      curUi.initUi({
+        view: initialView,
+        tasksTab: initialTasksTab,
+        flowSlug: initial.initialFlowSlug ?? null,
+        userId: initial.userId,
+        previewMode: initial.previewMode,
+        hasBootedFromCache: Boolean(initial.bootFromLocalCache) && !initial.previewMode,
+      });
+    }
+
     // Support legacy ?v=agenda&c=<id> bookmarks while immediately rewriting to clean paths
     const params = new URLSearchParams(window.location.search);
     const legacyV = params.get('v');
@@ -247,8 +266,12 @@ export function Shell({ initial }: ShellProps) {
   }, [
     initial.bootFromLocalCache,
     initial.initialCanvasSlug,
+    initial.initialFlowSlug,
+    initial.initialRouteView,
+    initial.initialTasksTab,
     initial.previewMode,
     initial.settings.lastCanvasId,
+    initial.settings.lastView,
     initial.userId,
   ]);
 

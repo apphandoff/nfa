@@ -2,56 +2,52 @@
 
 import { create } from 'zustand';
 import {
+  appendCardSubStep,
+  applyCardStatus,
   canConnectEdge,
-  computeChildPosition,
+  collectAccounts,
+  computeNewCardPosition,
   createBlankFlowProject,
   createStarterFlows,
-  getNewlyUnlockedNodeIds,
+  cycleCardSubStep,
+  migrateFlowProject,
+  toMinimalCardJson,
 } from '@/lib/flow/engine';
-import type {
-  AgentModelId,
-  BrainKindId,
-  FlowEdge,
-  FlowNode,
-  FlowNodeKind,
-  FlowNodeStatus,
-  FlowProject,
-  FlowViewport,
-  ManualKindId,
-  WorkKindId,
+import {
+  DEFAULT_ACCOUNTS,
+  sanitizeAccountName,
+  type FlowArtifact,
+  type FlowCard,
+  type FlowCardStatus,
+  type FlowEdge,
+  type FlowProject,
+  type FlowToolId,
+  type FlowViewport,
+  type TaskTypeId,
 } from '@/lib/flow/types';
-import type { RippleTone } from '@/lib/flow/fx-shader';
 import { slugifyName } from '@/lib/slug';
+import { useUiStore } from '@/lib/store/ui';
 import { idbGet, idbSet } from '@/lib/sync/idb';
 
-const LS_FLOWS_KEY = 'nfa:v2:flows';
-const LS_ACTIVE_FLOW_KEY = 'nfa:v2:activeFlowId';
-const IDB_FLOWS_KEY = 'flows:all';
-
-export interface FlowFxRequest {
-  id: number;
-  kind: 'ripple' | 'confetti';
-  x: number;
-  y: number;
-  tone?: RippleTone;
-}
+const LS_FLOWS_V3_KEY = 'nfa:v3:flows';
+const LS_FLOWS_V2_LEGACY_KEY = 'nfa:v2:flows';
+const LS_ACCOUNTS_KEY = 'nfa:v3:flowAccounts';
+const LS_ACTIVE_FLOW_KEY = 'nfa:v3:activeFlowId';
+const IDB_FLOWS_KEY = 'flows:v3:all';
 
 interface FlowHistorySnapshot {
   flowId: string;
-  nodes: FlowNode[];
+  cards: FlowCard[];
   edges: FlowEdge[];
 }
 
 interface FlowStore {
   flows: FlowProject[];
+  accounts: string[];
   activeFlowId: string;
-  selectedNodeId: string | null;
+  selectedCardId: string | null;
   selectedEdgeId: string | null;
   hydrated: boolean;
-  /** Recently unlocked node IDs (glow emerald for ~1.8s when an upstream Output turns green) */
-  recentlyUnlockedIds: string[];
-  /** Ephemeral FX queue consumed by FlowFxLayer */
-  fxQueue: FlowFxRequest[];
   undoStack: FlowHistorySnapshot[];
   redoStack: FlowHistorySnapshot[];
 
@@ -62,63 +58,96 @@ interface FlowStore {
   renameFlow: (id: string, name: string) => void;
   duplicateFlow: (id: string) => FlowProject | null;
   deleteFlow: (id: string) => void;
-  selectNode: (id: string | null) => void;
+  selectCard: (id: string | null) => void;
   selectEdge: (id: string | null) => void;
 
   setViewport: (viewport: FlowViewport) => void;
-  addNode: (
-    kind: FlowNodeKind,
-    opts?: {
-      x?: number;
-      y?: number;
-      title?: string;
-      model?: AgentModelId;
-      workKind?: WorkKindId;
-      manualKind?: ManualKindId;
-      brainKind?: BrainKindId;
-      artifacts?: string[];
-      connectFromId?: string;
-      edgeLabel?: string;
-    }
-  ) => FlowNode | null;
-  updateNode: (nodeId: string, patch: Partial<FlowNode>) => void;
-  moveNode: (nodeId: string, x: number, y: number, recordHistory?: boolean) => void;
-  deleteNode: (nodeId: string) => void;
 
-  connectNodes: (
-    sourceId: string,
-    targetId: string,
-    label?: string
-  ) => FlowEdge | null;
-  updateEdge: (edgeId: string, patch: Partial<FlowEdge>) => void;
+  addCard: (opts?: {
+    x?: number;
+    y?: number;
+    tool?: FlowToolId;
+    task?: string;
+    account?: string;
+  }) => FlowCard | null;
+  updateCard: (cardId: string, patch: Partial<Omit<FlowCard, 'id'>>) => void;
+  moveCard: (cardId: string, x: number, y: number, recordHistory?: boolean) => void;
+  commitCardMove: (cardId: string, prevX: number, prevY: number) => void;
+  deleteCard: (cardId: string) => void;
+
+  setCardStatus: (cardId: string, status: FlowCardStatus) => boolean;
+  toggleCardType: (cardId: string, taskType: TaskTypeId) => void;
+  setCardOutput: (cardId: string, output: FlowArtifact | undefined) => void;
+
+  addCardStep: (cardId: string, text: string) => void;
+  updateCardStep: (cardId: string, stepId: string, text: string) => void;
+  cycleCardStepStatus: (cardId: string, stepId: string) => void;
+  deleteCardStep: (cardId: string, stepId: string) => void;
+
+  connectCards: (sourceId: string, targetId: string) => FlowEdge | null;
   deleteEdge: (edgeId: string) => void;
 
-  setNodeStatus: (
-    nodeId: string,
-    status: FlowNodeStatus,
-    fxPoint?: { x: number; y: number }
-  ) => { unlockedIds: string[]; flowCompleted: boolean };
-  triggerFx: (fx: Omit<FlowFxRequest, 'id'>) => void;
-  consumeFx: (upToId: number) => void;
+  addAccount: (rawName: string) => string | null;
 
   undo: () => void;
   redo: () => void;
 }
 
-let fxSeq = 1;
-let persistTimer: number | null = null;
-let unlockTimer: number | null = null;
+let idbPersistTimer: number | null = null;
+let remoteSyncTimer: number | null = null;
 
-function readFlowsLocal(): FlowProject[] | null {
+function readLocalFlows(): FlowProject[] | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(LS_FLOWS_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed) || parsed.length === 0) return null;
-    return parsed as FlowProject[];
+    const v3Raw = window.localStorage.getItem(LS_FLOWS_V3_KEY);
+    if (v3Raw) {
+      const parsed = JSON.parse(v3Raw) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const migrated = parsed
+          .map((item) => migrateFlowProject(item))
+          .filter((f): f is FlowProject => f !== null);
+        if (migrated.length > 0) return migrated;
+      }
+    }
+
+    // One-time zero-loss migration if user had custom v2 flows in localStorage
+    const v2Raw = window.localStorage.getItem(LS_FLOWS_V2_LEGACY_KEY);
+    if (v2Raw) {
+      const parsed = JSON.parse(v2Raw) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        // Check if v2 was only untouched default starters; if so, prefer the new 6-card starter
+        const ids = parsed.map((p) => (p as { id?: string })?.id);
+        const isOnlyOldStarter =
+          ids.length <= 2 &&
+          ids.every(
+            (id) => id === 'flow-editx-pipeline' || id === 'flow-agency-site'
+          );
+        const migrated = parsed
+          .map((item) => migrateFlowProject(item))
+          .filter((f): f is FlowProject => f !== null);
+        if (!isOnlyOldStarter && migrated.length > 0) {
+          return [...createStarterFlows(), ...migrated];
+        }
+      }
+    }
+    return null;
   } catch {
     return null;
+  }
+}
+
+function readLocalAccounts(): string[] {
+  if (typeof window === 'undefined') return [...DEFAULT_ACCOUNTS];
+  try {
+    const raw = window.localStorage.getItem(LS_ACCOUNTS_KEY);
+    if (!raw) return [...DEFAULT_ACCOUNTS];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [...DEFAULT_ACCOUNTS];
+    return parsed
+      .map((a) => (typeof a === 'string' ? sanitizeAccountName(a) : ''))
+      .filter(Boolean);
+  } catch {
+    return [...DEFAULT_ACCOUNTS];
   }
 }
 
@@ -131,46 +160,78 @@ function readActiveFlowIdLocal(): string | null {
   }
 }
 
-function persistFlows(flows: FlowProject[], activeFlowId: string) {
+function scheduleRemoteSave(
+  flows: FlowProject[],
+  accounts: string[],
+  activeFlowId: string
+) {
   if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(LS_FLOWS_KEY, JSON.stringify(flows));
-    window.localStorage.setItem(LS_ACTIVE_FLOW_KEY, activeFlowId);
-  } catch {
-    // Quota exceeded — IndexedDB still stores it
-  }
-  if (persistTimer !== null) window.clearTimeout(persistTimer);
-  persistTimer = window.setTimeout(() => {
-    persistTimer = null;
-    void idbSet(IDB_FLOWS_KEY, flows);
-  }, 180);
+  if (useUiStore.getState().previewMode) return;
+
+  if (remoteSyncTimer !== null) window.clearTimeout(remoteSyncTimer);
+  remoteSyncTimer = window.setTimeout(() => {
+    remoteSyncTimer = null;
+    void fetch('/api/flows', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        flows: flows.map((f) => ({
+          ...f,
+          cards: f.cards.map(toMinimalCardJson),
+        })),
+        accounts,
+        activeFlowId,
+      }),
+    }).catch(() => {
+      // Offline or unauthenticated preview — localStorage + IDB hold the source of truth
+    });
+  }, 550);
 }
 
-function defaultTitleForKind(kind: FlowNodeKind): string {
-  switch (kind) {
-    case 'agent':
-      return 'new agent handoff';
-    case 'output':
-      return 'expected outputs';
-    case 'brain':
-      return 'pause & think';
-    case 'manual':
-      return 'manual step';
-    case 'decision':
-      return 'branch decision?';
+function persistAll(
+  flows: FlowProject[],
+  accounts: string[],
+  activeFlowId: string,
+  syncRemote = true
+) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LS_FLOWS_V3_KEY, JSON.stringify(flows));
+    window.localStorage.setItem(LS_ACCOUNTS_KEY, JSON.stringify(accounts));
+    window.localStorage.setItem(LS_ACTIVE_FLOW_KEY, activeFlowId);
+  } catch {
+    // Quota exceeded — IndexedDB still persists it
   }
+
+  if (idbPersistTimer !== null) window.clearTimeout(idbPersistTimer);
+  idbPersistTimer = window.setTimeout(() => {
+    idbPersistTimer = null;
+    void idbSet(IDB_FLOWS_KEY, { flows, accounts, activeFlowId });
+  }, 180);
+
+  if (syncRemote) {
+    scheduleRemoteSave(flows, accounts, activeFlowId);
+  }
+}
+
+function cloneCards(cards: readonly FlowCard[]): FlowCard[] {
+  return cards.map((c) => ({
+    ...c,
+    type: c.type ? [...c.type] : undefined,
+    input: c.input ? { ...c.input } : undefined,
+    output: c.output ? { ...c.output } : undefined,
+    steps: c.steps ? c.steps.map((s) => ({ ...s })) : undefined,
+  }));
 }
 
 const INITIAL_STARTERS = createStarterFlows();
 
 export const useFlowStore = create<FlowStore>((set, get) => {
-  function pushUndo(flow: FlowProject) {
+  function pushUndo(flow: FlowProject, customCards?: FlowCard[]) {
     const snap: FlowHistorySnapshot = {
       flowId: flow.id,
-      nodes: flow.nodes.map((n) => ({
-        ...n,
-        artifacts: n.artifacts ? [...n.artifacts] : undefined,
-      })),
+      cards: customCards ? cloneCards(customCards) : cloneCards(flow.cards),
       edges: flow.edges.map((e) => ({ ...e })),
     };
     const nextStack = [...get().undoStack, snap].slice(-30);
@@ -179,34 +240,39 @@ export const useFlowStore = create<FlowStore>((set, get) => {
 
   function mutateActiveFlow(
     mutator: (flow: FlowProject) => FlowProject,
-    options?: { recordHistory?: boolean }
-  ) {
+    options?: { recordHistory?: boolean; syncRemote?: boolean }
+  ): FlowProject | null {
     const state = get();
     const current = state.flows.find((f) => f.id === state.activeFlowId);
     if (!current) return null;
     if (options?.recordHistory) {
       pushUndo(current);
     }
-    const updated = {
+    const updated: FlowProject = {
       ...mutator(current),
       updatedAt: new Date().toISOString(),
     };
     const nextFlows = state.flows.map((f) =>
       f.id === current.id ? updated : f
     );
-    set({ flows: nextFlows });
-    persistFlows(nextFlows, state.activeFlowId);
+    const nextAccounts = collectAccounts(nextFlows, state.accounts);
+    set({ flows: nextFlows, accounts: nextAccounts });
+    persistAll(
+      nextFlows,
+      nextAccounts,
+      state.activeFlowId,
+      options?.syncRemote ?? true
+    );
     return updated;
   }
 
   return {
     flows: INITIAL_STARTERS,
+    accounts: collectAccounts(INITIAL_STARTERS, DEFAULT_ACCOUNTS),
     activeFlowId: INITIAL_STARTERS[0].id,
-    selectedNodeId: null,
+    selectedCardId: null,
     selectedEdgeId: null,
     hydrated: false,
-    recentlyUnlockedIds: [],
-    fxQueue: [],
     undoStack: [],
     redoStack: [],
 
@@ -218,36 +284,88 @@ export const useFlowStore = create<FlowStore>((set, get) => {
         return;
       }
 
-      const local = readFlowsLocal();
+      const localFlows = readLocalFlows();
+      const localAccounts = readLocalAccounts();
       const savedActiveId = readActiveFlowIdLocal();
 
-      const apply = (list: FlowProject[]) => {
+      const apply = (
+        list: FlowProject[],
+        accountsList: string[],
+        activeHint?: string | null
+      ) => {
         const bySlug = preferredSlug
           ? list.find((f) => f.slug === preferredSlug)
           : undefined;
-        const bySaved = savedActiveId
-          ? list.find((f) => f.id === savedActiveId)
+        const byHint = activeHint
+          ? list.find((f) => f.id === activeHint)
           : undefined;
-        const chosen = bySlug ?? bySaved ?? list[0];
+        const chosen = bySlug ?? byHint ?? list[0];
+        const mergedAccounts = collectAccounts(list, accountsList);
         set({
           flows: list,
+          accounts: mergedAccounts,
           activeFlowId: chosen.id,
           hydrated: true,
         });
       };
 
-      if (local && local.length > 0) {
-        apply(local);
-        return;
+      if (localFlows && localFlows.length > 0) {
+        apply(localFlows, localAccounts, savedActiveId);
+      } else {
+        apply(INITIAL_STARTERS, localAccounts, savedActiveId);
+        void idbGet<{
+          flows?: FlowProject[];
+          accounts?: string[];
+          activeFlowId?: string;
+        }>(IDB_FLOWS_KEY).then((fromIdb) => {
+          if (fromIdb && Array.isArray(fromIdb.flows) && fromIdb.flows.length > 0) {
+            const migrated = fromIdb.flows
+              .map((item) => migrateFlowProject(item))
+              .filter((f): f is FlowProject => f !== null);
+            if (migrated.length > 0) {
+              apply(
+                migrated,
+                fromIdb.accounts ?? localAccounts,
+                fromIdb.activeFlowId ?? savedActiveId
+              );
+            }
+          }
+        });
       }
 
-      // Apply starters synchronously, then check IDB in case localStorage was cleared
-      apply(INITIAL_STARTERS);
-      void idbGet<FlowProject[]>(IDB_FLOWS_KEY).then((fromIdb) => {
-        if (Array.isArray(fromIdb) && fromIdb.length > 0) {
-          apply(fromIdb);
-        }
-      });
+      // Background pull from Supabase when not in preview mode and no local v3 cache existed yet
+      if (
+        typeof window !== 'undefined' &&
+        !useUiStore.getState().previewMode &&
+        !localFlows
+      ) {
+        void fetch('/api/flows', { credentials: 'same-origin' })
+          .then((res) => (res.ok ? res.json() : null))
+          .then(
+            (
+              body: {
+                flows?: unknown[];
+                accounts?: string[];
+                activeFlowId?: string | null;
+              } | null
+            ) => {
+              if (!body || !Array.isArray(body.flows) || body.flows.length === 0) {
+                return;
+              }
+              const remote = body.flows
+                .map((item) => migrateFlowProject(item))
+                .filter((f): f is FlowProject => f !== null);
+              if (remote.length > 0) {
+                const accounts = collectAccounts(remote, body.accounts ?? localAccounts);
+                apply(remote, accounts, body.activeFlowId ?? savedActiveId);
+                persistAll(remote, accounts, get().activeFlowId, false);
+              }
+            }
+          )
+          .catch(() => {
+            // Keep local state silently
+          });
+      }
     },
 
     setActiveFlow: (id) => {
@@ -255,10 +373,10 @@ export const useFlowStore = create<FlowStore>((set, get) => {
       if (!target) return;
       set({
         activeFlowId: target.id,
-        selectedNodeId: null,
+        selectedCardId: null,
         selectedEdgeId: null,
       });
-      persistFlows(get().flows, target.id);
+      persistAll(get().flows, get().accounts, target.id);
     },
 
     setActiveFlowBySlug: (slug) => {
@@ -266,10 +384,10 @@ export const useFlowStore = create<FlowStore>((set, get) => {
       if (!target) return null;
       set({
         activeFlowId: target.id,
-        selectedNodeId: null,
+        selectedCardId: null,
         selectedEdgeId: null,
       });
-      persistFlows(get().flows, target.id);
+      persistAll(get().flows, get().accounts, target.id, false);
       return target;
     },
 
@@ -280,10 +398,10 @@ export const useFlowStore = create<FlowStore>((set, get) => {
       set({
         flows: nextFlows,
         activeFlowId: created.id,
-        selectedNodeId: created.nodes[0]?.id ?? null,
+        selectedCardId: null,
         selectedEdgeId: null,
       });
-      persistFlows(nextFlows, created.id);
+      persistAll(nextFlows, get().accounts, created.id);
       return created;
     },
 
@@ -302,7 +420,7 @@ export const useFlowStore = create<FlowStore>((set, get) => {
           : f
       );
       set({ flows: nextFlows });
-      persistFlows(nextFlows, get().activeFlowId);
+      persistAll(nextFlows, get().accounts, get().activeFlowId);
     },
 
     duplicateFlow: (id) => {
@@ -329,10 +447,10 @@ export const useFlowStore = create<FlowStore>((set, get) => {
       set({
         flows: nextFlows,
         activeFlowId: cloned.id,
-        selectedNodeId: null,
+        selectedCardId: null,
         selectedEdgeId: null,
       });
-      persistFlows(nextFlows, cloned.id);
+      persistAll(nextFlows, get().accounts, cloned.id);
       return cloned;
     },
 
@@ -343,10 +461,10 @@ export const useFlowStore = create<FlowStore>((set, get) => {
         set({
           flows: [fresh],
           activeFlowId: fresh.id,
-          selectedNodeId: fresh.nodes[0]?.id ?? null,
+          selectedCardId: null,
           selectedEdgeId: null,
         });
-        persistFlows([fresh], fresh.id);
+        persistAll([fresh], get().accounts, fresh.id);
         return;
       }
       const nextActive =
@@ -354,197 +472,290 @@ export const useFlowStore = create<FlowStore>((set, get) => {
       set({
         flows: remaining,
         activeFlowId: nextActive,
-        selectedNodeId: null,
+        selectedCardId: null,
         selectedEdgeId: null,
       });
-      persistFlows(remaining, nextActive);
+      persistAll(remaining, get().accounts, nextActive);
     },
 
-    selectNode: (selectedNodeId) =>
-      set({ selectedNodeId, selectedEdgeId: null }),
+    selectCard: (selectedCardId) =>
+      set({ selectedCardId, selectedEdgeId: null }),
 
     selectEdge: (selectedEdgeId) =>
-      set({ selectedEdgeId, selectedNodeId: null }),
+      set({ selectedEdgeId, selectedCardId: null }),
 
     setViewport: (viewport) => {
       mutateActiveFlow((flow) => ({ ...flow, viewport }), {
         recordHistory: false,
+        syncRemote: false,
       });
     },
 
-    addNode: (kind, opts) => {
+    addCard: (opts) => {
       const state = get();
       const flow = state.flows.find((f) => f.id === state.activeFlowId);
       if (!flow) return null;
 
-      let x = opts?.x ?? 220;
-      let y = opts?.y ?? 200;
+      const pos =
+        typeof opts?.x === 'number' && typeof opts?.y === 'number'
+          ? { x: Math.round(opts.x), y: Math.round(opts.y) }
+          : computeNewCardPosition(flow.cards);
 
-      const sourceNode = opts?.connectFromId
-        ? flow.nodes.find((n) => n.id === opts.connectFromId)
-        : undefined;
+      const card: FlowCard = {
+        id: `c-${crypto.randomUUID().slice(0, 8)}`,
+        tool: opts?.tool ?? 'claude-cowork',
+        task: opts?.task ?? '',
+        status: 'incomplete',
+        ...(opts?.account ? { account: sanitizeAccountName(opts.account) } : {}),
+        x: pos.x,
+        y: pos.y,
+      };
 
-      if (sourceNode && (opts?.x === undefined || opts?.y === undefined)) {
-        const pos = computeChildPosition(
-          sourceNode,
-          flow.nodes,
-          flow.edges,
-          kind
-        );
-        x = opts?.x ?? pos.x;
-        y = opts?.y ?? pos.y;
-      } else if (opts?.x === undefined && flow.nodes.length > 0) {
-        // Place neatly to the right of the rightmost node
-        const rightmost = flow.nodes.reduce((best, n) =>
-          n.x > best.x ? n : best
-        );
-        x = Math.round(rightmost.x + 320);
-        y = Math.round(rightmost.y);
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: [...cur.cards, card],
+        }),
+        { recordHistory: true }
+      );
+
+      set({ selectedCardId: card.id, selectedEdgeId: null });
+      return card;
+    },
+
+    updateCard: (cardId, patch) => {
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.map((c) => {
+            if (c.id !== cardId) return c;
+            const next: FlowCard = { ...c, ...patch };
+            // Keep canonical minimal fields: delete empty optional keys cleanly
+            if (!next.account) delete next.account;
+            else next.account = sanitizeAccountName(next.account);
+            if (!next.actionable_step || !next.actionable_step.trim()) {
+              delete next.actionable_step;
+            }
+            if (!next.type || next.type.length === 0) {
+              delete next.type;
+            }
+            if (!next.output || !next.output.name.trim()) {
+              delete next.output;
+            }
+            return next;
+          }),
+        }),
+        { recordHistory: false }
+      );
+    },
+
+    moveCard: (cardId, x, y, recordHistory = false) => {
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.map((c) =>
+            c.id === cardId ? { ...c, x: Math.round(x), y: Math.round(y) } : c
+          ),
+        }),
+        { recordHistory, syncRemote: false }
+      );
+    },
+
+    commitCardMove: (cardId, prevX, prevY) => {
+      const state = get();
+      const flow = state.flows.find((f) => f.id === state.activeFlowId);
+      if (!flow) return;
+      const before = flow.cards.map((c) =>
+        c.id === cardId ? { ...c, x: prevX, y: prevY } : c
+      );
+      pushUndo(flow, before);
+      persistAll(state.flows, state.accounts, state.activeFlowId, true);
+    },
+
+    deleteCard: (cardId) => {
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.filter((c) => c.id !== cardId),
+          edges: cur.edges.filter(
+            (e) => e.source !== cardId && e.target !== cardId
+          ),
+        }),
+        { recordHistory: true }
+      );
+      if (get().selectedCardId === cardId) {
+        set({ selectedCardId: null });
       }
+    },
 
-      const id = `n-${crypto.randomUUID().slice(0, 8)}`;
-      const node: FlowNode = {
-        id,
-        kind,
-        title: opts?.title ?? defaultTitleForKind(kind),
-        x,
-        y,
-        status: 'idle',
-        ...(kind === 'agent'
-          ? {
-              model: opts?.model ?? 'claude-code',
-              workKind: opts?.workKind ?? 'website',
-              subtitle: 'handoff ready',
+    setCardStatus: (cardId, status) => {
+      const state = get();
+      const flow = state.flows.find((f) => f.id === state.activeFlowId);
+      if (!flow) return false;
+      const nextCards = applyCardStatus(flow.cards, flow.edges, cardId, status);
+      if (!nextCards) return false;
+
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: nextCards,
+        }),
+        { recordHistory: true }
+      );
+      return true;
+    },
+
+    toggleCardType: (cardId, taskType) => {
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.map((c) => {
+            if (c.id !== cardId) return c;
+            const current = c.type ?? [];
+            const exists = current.includes(taskType);
+            const nextTypes = exists
+              ? current.filter((t) => t !== taskType)
+              : [...current, taskType];
+            const nextCard = { ...c };
+            if (nextTypes.length > 0) nextCard.type = nextTypes;
+            else delete nextCard.type;
+            return nextCard;
+          }),
+        }),
+        { recordHistory: true }
+      );
+    },
+
+    setCardOutput: (cardId, output) => {
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.map((c) => {
+            if (c.id !== cardId) return c;
+            const nextCard = { ...c };
+            if (output && output.name.trim()) {
+              nextCard.output = {
+                name: output.name.trim(),
+                format: output.format,
+              };
+            } else {
+              delete nextCard.output;
             }
-          : {}),
-        ...(kind === 'output'
-          ? {
-              artifacts: opts?.artifacts ?? ['output.md'],
-              subtitle: 'gates downstream agents',
+            return nextCard;
+          }),
+        }),
+        { recordHistory: true }
+      );
+    },
+
+    addCardStep: (cardId, text) => {
+      const clean = text.trim();
+      if (!clean) return;
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.map((c) => {
+            if (c.id !== cardId) return c;
+            return {
+              ...c,
+              steps: appendCardSubStep(c.steps, clean),
+            };
+          }),
+        }),
+        { recordHistory: true }
+      );
+    },
+
+    updateCardStep: (cardId, stepId, text) => {
+      const clean = text.trim();
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.map((c) => {
+            if (c.id !== cardId || !c.steps) return c;
+            const nextSteps = clean
+              ? c.steps.map((s) => (s.id === stepId ? { ...s, text: clean } : s))
+              : c.steps.filter((s) => s.id !== stepId);
+            const nextCard = { ...c };
+            if (nextSteps.length > 0) {
+              nextCard.steps = nextSteps;
+            } else {
+              delete nextCard.steps;
             }
-          : {}),
-        ...(kind === 'brain'
-          ? {
-              brainKind: opts?.brainKind ?? 'review-outputs',
-              subtitle: 'human checkpoint',
+            return nextCard;
+          }),
+        }),
+        { recordHistory: true }
+      );
+    },
+
+    cycleCardStepStatus: (cardId, stepId) => {
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.map((c) => {
+            if (c.id !== cardId || !c.steps) return c;
+            return {
+              ...c,
+              steps: cycleCardSubStep(c.steps, stepId),
+            };
+          }),
+        }),
+        { recordHistory: true }
+      );
+    },
+
+    deleteCardStep: (cardId, stepId) => {
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.map((c) => {
+            if (c.id !== cardId || !c.steps) return c;
+            const nextSteps = c.steps.filter((s) => s.id !== stepId);
+            const nextCard = { ...c };
+            if (nextSteps.length > 0) {
+              nextCard.steps = nextSteps;
+            } else {
+              delete nextCard.steps;
             }
-          : {}),
-        ...(kind === 'manual'
-          ? {
-              manualKind: opts?.manualKind ?? 'github',
-              subtitle: 'manual action',
-            }
-          : {}),
-        ...(kind === 'decision'
-          ? {
-              decisionPrompt: 'choose the next branch',
-              subtitle: 'branch gate',
-            }
-          : {}),
+            return nextCard;
+          }),
+        }),
+        { recordHistory: true }
+      );
+    },
+
+    connectCards: (sourceId, targetId) => {
+      const state = get();
+      const flow = state.flows.find((f) => f.id === state.activeFlowId);
+      if (!flow) return null;
+      if (!canConnectEdge(sourceId, targetId, flow.edges)) return null;
+
+      const edge: FlowEdge = {
+        id: `e-${crypto.randomUUID().slice(0, 8)}`,
+        source: sourceId,
+        target: targetId,
       };
 
       mutateActiveFlow(
         (cur) => {
-          const nextEdges = [...cur.edges];
-          if (sourceNode) {
-            nextEdges.push({
-              id: `e-${crypto.randomUUID().slice(0, 8)}`,
-              source: sourceNode.id,
-              target: node.id,
-              label: opts?.edgeLabel,
-              isOutputGate: sourceNode.kind === 'output' ? true : undefined,
-            });
-          }
+          const nextEdges = [...cur.edges, edge];
+          // Keep invariant: if source is incomplete and target was completed, reset target
+          const src = cur.cards.find((c) => c.id === sourceId);
+          const nextCards =
+            src && src.status !== 'completed'
+              ? applyCardStatus(cur.cards, nextEdges, targetId, 'incomplete') ?? cur.cards
+              : cur.cards;
           return {
             ...cur,
-            nodes: [...cur.nodes, node],
+            cards: nextCards,
             edges: nextEdges,
           };
         },
         { recordHistory: true }
       );
 
-      set({ selectedNodeId: node.id, selectedEdgeId: null });
-      return node;
-    },
-
-    updateNode: (nodeId, patch) => {
-      mutateActiveFlow(
-        (cur) => ({
-          ...cur,
-          nodes: cur.nodes.map((n) =>
-            n.id === nodeId ? { ...n, ...patch } : n
-          ),
-        }),
-        { recordHistory: false }
-      );
-    },
-
-    moveNode: (nodeId, x, y, recordHistory = false) => {
-      mutateActiveFlow(
-        (cur) => ({
-          ...cur,
-          nodes: cur.nodes.map((n) =>
-            n.id === nodeId ? { ...n, x: Math.round(x), y: Math.round(y) } : n
-          ),
-        }),
-        { recordHistory }
-      );
-    },
-
-    deleteNode: (nodeId) => {
-      mutateActiveFlow(
-        (cur) => ({
-          ...cur,
-          nodes: cur.nodes.filter((n) => n.id !== nodeId),
-          edges: cur.edges.filter(
-            (e) => e.source !== nodeId && e.target !== nodeId
-          ),
-        }),
-        { recordHistory: true }
-      );
-      if (get().selectedNodeId === nodeId) {
-        set({ selectedNodeId: null });
-      }
-    },
-
-    connectNodes: (sourceId, targetId, label) => {
-      const state = get();
-      const flow = state.flows.find((f) => f.id === state.activeFlowId);
-      if (!flow) return null;
-      if (!canConnectEdge(sourceId, targetId, flow.edges)) return null;
-      const sourceNode = flow.nodes.find((n) => n.id === sourceId);
-      if (!sourceNode) return null;
-
-      const edge: FlowEdge = {
-        id: `e-${crypto.randomUUID().slice(0, 8)}`,
-        source: sourceId,
-        target: targetId,
-        label,
-        isOutputGate: sourceNode.kind === 'output' ? true : undefined,
-      };
-
-      mutateActiveFlow(
-        (cur) => ({
-          ...cur,
-          edges: [...cur.edges, edge],
-        }),
-        { recordHistory: true }
-      );
-
       return edge;
-    },
-
-    updateEdge: (edgeId, patch) => {
-      mutateActiveFlow(
-        (cur) => ({
-          ...cur,
-          edges: cur.edges.map((e) =>
-            e.id === edgeId ? { ...e, ...patch } : e
-          ),
-        }),
-        { recordHistory: false }
-      );
     },
 
     deleteEdge: (edgeId) => {
@@ -560,84 +771,15 @@ export const useFlowStore = create<FlowStore>((set, get) => {
       }
     },
 
-    setNodeStatus: (nodeId, status, fxPoint) => {
+    addAccount: (rawName) => {
+      const clean = sanitizeAccountName(rawName);
+      if (!clean) return null;
       const state = get();
-      const flow = state.flows.find((f) => f.id === state.activeFlowId);
-      if (!flow) return { unlockedIds: [], flowCompleted: false };
-      const node = flow.nodes.find((n) => n.id === nodeId);
-      if (!node || node.status === status) {
-        return { unlockedIds: [], flowCompleted: false };
-      }
-
-      const unlockedIds =
-        status === 'done'
-          ? getNewlyUnlockedNodeIds(nodeId, flow.nodes, flow.edges)
-          : [];
-
-      const updated = mutateActiveFlow(
-        (cur) => ({
-          ...cur,
-          nodes: cur.nodes.map((n) =>
-            n.id === nodeId ? { ...n, status } : n
-          ),
-        }),
-        { recordHistory: true }
-      );
-
-      const flowCompleted = Boolean(
-        updated &&
-          updated.nodes.length > 0 &&
-          updated.nodes.every((n) => n.status === 'done')
-      );
-
-      if (unlockedIds.length > 0) {
-        set({ recentlyUnlockedIds: unlockedIds });
-        if (typeof window !== 'undefined') {
-          if (unlockTimer !== null) window.clearTimeout(unlockTimer);
-          unlockTimer = window.setTimeout(() => {
-            set({ recentlyUnlockedIds: [] });
-            unlockTimer = null;
-          }, 2200);
-        }
-      }
-
-      if (fxPoint) {
-        if (status === 'handed_off') {
-          get().triggerFx({
-            kind: 'ripple',
-            x: fxPoint.x,
-            y: fxPoint.y,
-            tone: 'handoff',
-          });
-        } else if (status === 'done') {
-          get().triggerFx({
-            kind: 'ripple',
-            x: fxPoint.x,
-            y: fxPoint.y,
-            tone: unlockedIds.length > 0 ? 'unlock' : 'complete',
-          });
-          if (flowCompleted || unlockedIds.length > 0 || node.kind === 'output') {
-            get().triggerFx({
-              kind: 'confetti',
-              x: fxPoint.x,
-              y: fxPoint.y,
-            });
-          }
-        }
-      }
-
-      return { unlockedIds, flowCompleted };
-    },
-
-    triggerFx: (fx) => {
-      const next: FlowFxRequest = { ...fx, id: fxSeq++ };
-      set((state) => ({ fxQueue: [...state.fxQueue, next].slice(-12) }));
-    },
-
-    consumeFx: (upToId) => {
-      set((state) => ({
-        fxQueue: state.fxQueue.filter((item) => item.id > upToId),
-      }));
+      if (state.accounts.includes(clean)) return clean;
+      const nextAccounts = [...state.accounts, clean];
+      set({ accounts: nextAccounts });
+      persistAll(state.flows, nextAccounts, state.activeFlowId, true);
+      return clean;
     },
 
     undo: () => {
@@ -649,14 +791,14 @@ export const useFlowStore = create<FlowStore>((set, get) => {
 
       const redoSnap: FlowHistorySnapshot = {
         flowId: current.id,
-        nodes: current.nodes,
-        edges: current.edges,
+        cards: cloneCards(current.cards),
+        edges: current.edges.map((e) => ({ ...e })),
       };
       const nextFlows = state.flows.map((f) =>
         f.id === current.id
           ? {
               ...f,
-              nodes: snap.nodes,
+              cards: snap.cards,
               edges: snap.edges,
               updatedAt: new Date().toISOString(),
             }
@@ -668,7 +810,7 @@ export const useFlowStore = create<FlowStore>((set, get) => {
         undoStack: state.undoStack.slice(0, -1),
         redoStack: [...state.redoStack, redoSnap].slice(-30),
       });
-      persistFlows(nextFlows, state.activeFlowId);
+      persistAll(nextFlows, state.accounts, state.activeFlowId, true);
     },
 
     redo: () => {
@@ -680,14 +822,14 @@ export const useFlowStore = create<FlowStore>((set, get) => {
 
       const undoSnap: FlowHistorySnapshot = {
         flowId: current.id,
-        nodes: current.nodes,
-        edges: current.edges,
+        cards: cloneCards(current.cards),
+        edges: current.edges.map((e) => ({ ...e })),
       };
       const nextFlows = state.flows.map((f) =>
         f.id === current.id
           ? {
               ...f,
-              nodes: snap.nodes,
+              cards: snap.cards,
               edges: snap.edges,
               updatedAt: new Date().toISOString(),
             }
@@ -699,7 +841,7 @@ export const useFlowStore = create<FlowStore>((set, get) => {
         redoStack: state.redoStack.slice(0, -1),
         undoStack: [...state.undoStack, undoSnap].slice(-30),
       });
-      persistFlows(nextFlows, state.activeFlowId);
+      persistAll(nextFlows, state.accounts, state.activeFlowId, true);
     },
   };
 });
