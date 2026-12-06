@@ -10,6 +10,7 @@ import {
   savePinToDatabase,
   verifyConfiguredPin,
 } from '@/lib/auth/pin';
+import { checkDatabaseHealth } from '@/lib/db/health';
 import { hasAppPin, hasFullServerSupabaseConfig } from '@/lib/env';
 
 function attachPinCookie(res: NextResponse, token: string) {
@@ -25,14 +26,16 @@ function attachPinCookie(res: NextResponse, token: string) {
 export async function GET(req: NextRequest) {
   const configured = hasFullServerSupabaseConfig();
   const envPinManaged = hasAppPin();
-  const [hasPin, unlocked] = await Promise.all([
+  const [hasPin, unlocked, health] = await Promise.all([
     isPinConfigured(),
     hasValidPinSession(req),
+    checkDatabaseHealth(),
   ]);
 
   return NextResponse.json(
     {
       configured,
+      dbReady: health.ready,
       hasPin,
       unlocked,
       pinLength: getExpectedPinLength(),

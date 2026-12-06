@@ -50,3 +50,5 @@ next-env.d.ts
 # local per-deployment Supabase migrations (committed schema lives in /db/setup.sql)
 /supabase
 
+# local agent lessons & standards
+/virtue.md

@@ -2,24 +2,33 @@
 
 import { Suspense, useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { useSearchParams } from 'next/navigation';
 import { Backdrop } from '@/components/shell/Backdrop';
 import { Grain } from '@/components/shell/Grain';
 import { Logo } from '@/components/ui/Logo';
 import { Otp } from '@/components/ui/pin';
 
 function sanitizeNextPath(raw: string | null): string {
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//')) return '/flow';
+  if (
+    !raw ||
+    !raw.startsWith('/') ||
+    raw.startsWith('//') ||
+    raw.startsWith('/login')
+  ) {
+    return '/flow';
+  }
   return raw;
 }
 
 function LoginScreen() {
-  const router = useRouter();
   const searchParams = useSearchParams();
   const nextPath = sanitizeNextPath(searchParams.get('next'));
 
-  const [pinState, setPinState] = useState<'loading' | 'ready' | 'needs-setup'>('loading');
+  const [pinState, setPinState] = useState<'loading' | 'ready' | 'needs-setup'>(
+    'loading'
+  );
   const [pinLength, setPinLength] = useState<4 | 6>(4);
+  const [dbReady, setDbReady] = useState<boolean>(true);
 
   useEffect(() => {
     let cancelled = false;
@@ -28,6 +37,7 @@ function LoginScreen() {
         res.ok
           ? (res.json() as Promise<{
               configured: boolean;
+              dbReady?: boolean;
               hasPin: boolean;
               unlocked: boolean;
               pinLength?: 4 | 6;
@@ -42,8 +52,16 @@ function LoginScreen() {
         if (data.pinLength === 6 || data.pinLength === 4) {
           setPinLength(data.pinLength);
         }
+        const ready = data.dbReady !== false;
+        setDbReady(ready);
+
+        // If SQL hasn't been run yet, go straight to setup instead of showing PIN login
+        if (!ready) {
+          window.location.replace('/onboarding');
+          return;
+        }
         if (data.unlocked) {
-          router.replace(nextPath);
+          window.location.replace(nextPath);
           return;
         }
         if (!data.hasPin) {
@@ -58,7 +76,7 @@ function LoginScreen() {
     return () => {
       cancelled = true;
     };
-  }, [nextPath, router]);
+  }, [nextPath]);
 
   const handleVerify = useCallback(async (code: string): Promise<boolean> => {
     const res = await fetch('/api/auth/pin', {
@@ -78,9 +96,10 @@ function LoginScreen() {
   }, []);
 
   const handleVerified = useCallback(() => {
-    router.replace(nextPath);
-    router.refresh();
-  }, [nextPath, router]);
+    // Hard navigation guarantees the fresh HttpOnly PIN cookie is sent immediately
+    // and avoids Next.js router.replace + router.refresh race stalling on "Unlocked".
+    window.location.assign(nextPath);
+  }, [nextPath]);
 
   return (
     <main
@@ -105,6 +124,8 @@ function LoginScreen() {
               Open setup
             </Link>
           </div>
+        ) : pinState === 'loading' ? (
+          <div className="mt-10 h-[56px]" aria-hidden="true" />
         ) : (
           <div className="mt-10 flex flex-col items-center">
             <Otp
@@ -120,12 +141,14 @@ function LoginScreen() {
               onVerified={handleVerified}
             />
 
-            <Link
-              href="/onboarding"
-              className="mt-7 text-[12px] tracking-[0.02em] text-[var(--text-3)] transition-colors hover:text-[var(--text-2)]"
-            >
-              setup
-            </Link>
+            {!dbReady && (
+              <Link
+                href="/onboarding"
+                className="mt-7 text-[12px] tracking-[0.02em] text-[var(--text-3)] transition-colors hover:text-[var(--text-2)]"
+              >
+                setup
+              </Link>
+            )}
           </div>
         )}
       </div>

@@ -28,6 +28,7 @@ interface OnboardingStatus {
   hasDefaultTaste: boolean;
   supabaseSqlEditorUrl: string;
   unlocked: boolean;
+  mcpPath: string | null;
   setupSql: string | null;
   error?: string;
 }
@@ -144,8 +145,24 @@ export default function OnboardingPage() {
     | { state: 'error'; message: string }
   >({ state: 'idle' });
 
-  const mcpUrl = origin ? `${origin}/mcp` : '/mcp';
-  const cliCommand = `claude mcp add --transport http nfa ${mcpUrl}`;
+  const [revealToken, setRevealToken] = useState(false);
+
+  const mcpPath = status?.unlocked ? status.mcpPath : null;
+  const mcpUrl = mcpPath ? (origin ? `${origin}${mcpPath}` : mcpPath) : '';
+  const maskedMcpUrl = (() => {
+    if (!mcpUrl) return '';
+    const idx = mcpUrl.indexOf('/mcp/');
+    if (idx === -1) return mcpUrl;
+    const prefix = mcpUrl.slice(0, idx + 5);
+    const tok = mcpUrl.slice(idx + 5);
+    return `${prefix}${tok.slice(0, 8)}••••••••••••••••`;
+  })();
+  const cliCommand = mcpUrl
+    ? `claude mcp add --transport http nfa ${mcpUrl}`
+    : '';
+  const maskedCliCommand = maskedMcpUrl
+    ? `claude mcp add --transport http nfa ${maskedMcpUrl}`
+    : '';
 
   const flashCopy = useCallback(async (key: string, text: string) => {
     try {
@@ -271,9 +288,10 @@ export default function OnboardingPage() {
   }, [refreshStatus]);
 
   async function handleTestMcp() {
+    if (!mcpPath) return;
     setMcpProbe({ state: 'testing' });
     try {
-      const initRes = await fetch('/mcp', {
+      const initRes = await fetch(mcpPath, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -296,7 +314,7 @@ export default function OnboardingPage() {
       }
 
       const [toolsRes, skillsRes] = await Promise.all([
-        fetch('/mcp', {
+        fetch(mcpPath, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -309,7 +327,7 @@ export default function OnboardingPage() {
             params: {},
           }),
         }),
-        fetch('/mcp', {
+        fetch(mcpPath, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -348,8 +366,7 @@ export default function OnboardingPage() {
         method: 'POST',
         credentials: 'same-origin',
       });
-      router.replace('/flow');
-      router.refresh();
+      window.location.assign('/flow');
     } finally {
       setFinishing(false);
     }
@@ -679,7 +696,7 @@ export default function OnboardingPage() {
             )}
           </section>
         ) : (
-          /* ── STEP 3: DIRECT CLAUDE MCP (ZERO OAUTH!) ─────────────────── */
+          /* ── STEP 3: PRIVATE DIRECT CLAUDE MCP ──────────────────────── */
           <section data-testid="onboarding-step-3" className="mt-6">
             <div className="flex items-center gap-3.5">
               <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border border-[#D97757]/25 bg-[#1D1513]">
@@ -690,90 +707,118 @@ export default function OnboardingPage() {
                   Connect Claude
                 </h1>
                 <p className="mt-0.5 text-[13px] text-white/50">
-                  Direct MCP · paste URL and connect, no sign-in needed
+                  Private URL · direct connect, blocked for everyone else
                 </p>
               </div>
             </div>
 
-            {/* MCP URL + live Test */}
-            <div className="mt-5 space-y-3">
-              <div>
-                <div className="flex items-center justify-between">
+            {!mcpPath ? (
+              <div className="mt-6 rounded-[18px] border border-white/[0.07] bg-[#121620] p-5 text-center">
+                <p className="text-[13.5px] text-white/75">
+                  Unlock with your PIN to reveal your private MCP URL.
+                </p>
+                <p className="mt-1 text-[12px] text-white/40">
+                  Bare <code className="font-mono text-white/60">/mcp</code> is locked — only your secret URL works.
+                </p>
+                <button
+                  type="button"
+                  data-testid="onboarding-unlock-first-btn"
+                  onClick={() => setStep(2)}
+                  className="mt-4 inline-flex h-9 cursor-pointer items-center justify-center rounded-full bg-[#F5F5F7] px-5 text-[13px] font-medium text-[#0B0D13] transition-opacity hover:opacity-90"
+                >
+                  Enter PIN
+                </button>
+              </div>
+            ) : (
+              /* MCP URL + live Test */
+              <div className="mt-5 space-y-3">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] tracking-[0.06em] text-white/40 uppercase">
+                      Private connector URL
+                    </span>
+                    <div className="flex items-center gap-3">
+                      {mcpProbe.state === 'ok' && (
+                        <span className="flex items-center gap-1 font-mono text-[11px] text-[#3ECF8E]">
+                          <CheckGlyph />
+                          {mcpProbe.tools} tools · {mcpProbe.skills} skills live
+                        </span>
+                      )}
+                      {mcpProbe.state === 'error' && (
+                        <span className="font-mono text-[11px] text-amber-300">
+                          {mcpProbe.message}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setRevealToken((prev) => !prev)}
+                        className="cursor-pointer font-mono text-[11px] text-white/45 transition-colors hover:text-white/80"
+                      >
+                        {revealToken ? 'Hide' : 'Reveal'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-1.5 flex items-center gap-1.5 rounded-[14px] border border-white/[0.07] bg-[#121620] p-2 pl-3.5">
+                    <code
+                      data-testid="onboarding-mcp-url"
+                      className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-white/90"
+                    >
+                      {revealToken ? mcpUrl : maskedMcpUrl}
+                    </code>
+                    <button
+                      type="button"
+                      data-testid="test-mcp-btn"
+                      disabled={mcpProbe.state === 'testing'}
+                      onClick={() => void handleTestMcp()}
+                      className="h-8 shrink-0 cursor-pointer rounded-[9px] bg-white/[0.06] px-3 text-[12px] font-medium text-white/80 transition-colors hover:bg-white/[0.11] hover:text-white disabled:opacity-50"
+                    >
+                      {mcpProbe.state === 'testing' ? 'Testing…' : 'Test'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void flashCopy('mcp-url', mcpUrl)}
+                      className={`flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] px-3 text-[12px] font-medium transition-colors ${
+                        copiedKey === 'mcp-url'
+                          ? 'bg-[#163126] text-[#3ECF8E]'
+                          : 'bg-[#1F2534] text-[#F5F5F7] hover:bg-[#283044]'
+                      }`}
+                    >
+                      {copiedKey === 'mcp-url' ? <CheckGlyph /> : <CopyGlyph />}
+                      <span>{copiedKey === 'mcp-url' ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Claude Code CLI */}
+                <div>
                   <span className="font-mono text-[11px] tracking-[0.06em] text-white/40 uppercase">
-                    Connector URL
+                    Claude Code CLI
                   </span>
-                  {mcpProbe.state === 'ok' && (
-                    <span className="flex items-center gap-1 font-mono text-[11px] text-[#3ECF8E]">
-                      <CheckGlyph />
-                      {mcpProbe.tools} tools · {mcpProbe.skills} skills live
-                    </span>
-                  )}
-                  {mcpProbe.state === 'error' && (
-                    <span className="font-mono text-[11px] text-amber-300">
-                      {mcpProbe.message}
-                    </span>
-                  )}
+                  <div className="mt-1.5 flex items-center gap-1.5 rounded-[14px] border border-white/[0.07] bg-[#121620] p-2 pl-3.5">
+                    <code className="no-scrollbar min-w-0 flex-1 overflow-x-auto font-mono text-[12px] whitespace-nowrap text-white/80">
+                      {revealToken ? cliCommand : maskedCliCommand}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void flashCopy('mcp-cli', cliCommand)}
+                      className={`flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] px-3 text-[12px] font-medium transition-colors ${
+                        copiedKey === 'mcp-cli'
+                          ? 'bg-[#163126] text-[#3ECF8E]'
+                          : 'bg-[#1F2534] text-[#F5F5F7] hover:bg-[#283044]'
+                      }`}
+                    >
+                      {copiedKey === 'mcp-cli' ? <CheckGlyph /> : <CopyGlyph />}
+                      <span>{copiedKey === 'mcp-cli' ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
                 </div>
 
-                <div className="mt-1.5 flex items-center gap-1.5 rounded-[14px] border border-white/[0.07] bg-[#121620] p-2 pl-3.5">
-                  <code
-                    data-testid="onboarding-mcp-url"
-                    className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-white/90"
-                  >
-                    {mcpUrl}
-                  </code>
-                  <button
-                    type="button"
-                    data-testid="test-mcp-btn"
-                    disabled={mcpProbe.state === 'testing'}
-                    onClick={() => void handleTestMcp()}
-                    className="h-8 shrink-0 cursor-pointer rounded-[9px] bg-white/[0.06] px-3 text-[12px] font-medium text-white/80 transition-colors hover:bg-white/[0.11] hover:text-white disabled:opacity-50"
-                  >
-                    {mcpProbe.state === 'testing' ? 'Testing…' : 'Test'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void flashCopy('mcp-url', mcpUrl)}
-                    className={`flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] px-3 text-[12px] font-medium transition-colors ${
-                      copiedKey === 'mcp-url'
-                        ? 'bg-[#163126] text-[#3ECF8E]'
-                        : 'bg-[#1F2534] text-[#F5F5F7] hover:bg-[#283044]'
-                    }`}
-                  >
-                    {copiedKey === 'mcp-url' ? <CheckGlyph /> : <CopyGlyph />}
-                    <span>{copiedKey === 'mcp-url' ? 'Copied' : 'Copy'}</span>
-                  </button>
-                </div>
+                <p className="pt-1 text-[12.5px] leading-relaxed text-white/45">
+                  Paste this private URL in <span className="text-white/75">Claude → Settings → Connectors → Add custom connector</span>. Rotate it anytime in Settings.
+                </p>
               </div>
-
-              {/* Claude Code CLI */}
-              <div>
-                <span className="font-mono text-[11px] tracking-[0.06em] text-white/40 uppercase">
-                  Claude Code CLI
-                </span>
-                <div className="mt-1.5 flex items-center gap-1.5 rounded-[14px] border border-white/[0.07] bg-[#121620] p-2 pl-3.5">
-                  <code className="no-scrollbar min-w-0 flex-1 overflow-x-auto font-mono text-[12px] whitespace-nowrap text-white/80">
-                    {cliCommand}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => void flashCopy('mcp-cli', cliCommand)}
-                    className={`flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] px-3 text-[12px] font-medium transition-colors ${
-                      copiedKey === 'mcp-cli'
-                        ? 'bg-[#163126] text-[#3ECF8E]'
-                        : 'bg-[#1F2534] text-[#F5F5F7] hover:bg-[#283044]'
-                    }`}
-                  >
-                    {copiedKey === 'mcp-cli' ? <CheckGlyph /> : <CopyGlyph />}
-                    <span>{copiedKey === 'mcp-cli' ? 'Copied' : 'Copy'}</span>
-                  </button>
-                </div>
-              </div>
-
-              <p className="pt-1 text-[12.5px] leading-relaxed text-white/45">
-                In Claude, go to <span className="text-white/75">Settings → Connectors → Add custom connector</span>, paste the URL above, and click <span className="text-white/75">Connect</span>.
-              </p>
-            </div>
+            )}
 
             <div className="mt-6 flex items-center justify-between">
               <button

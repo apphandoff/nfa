@@ -60,9 +60,9 @@ export async function loadInitialBoot({
     };
   }
 
-  // Check database readiness / schema version first so upgrades & first-run land cleanly in /onboarding
+  // Only redirect to /onboarding when the SQL setup has not been run yet
   const health = await checkDatabaseHealth();
-  if (!health.ready || !health.onboardingCompleted) {
+  if (!health.ready) {
     redirect('/onboarding');
   }
 

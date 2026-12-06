@@ -11,6 +11,12 @@ import {
   verifyStoredPinHash,
 } from './pin-core';
 import { CURRENT_SCHEMA_VERSION, REQUIRED_TABLES } from '@/lib/db/setup-sql';
+import {
+  deriveDefaultMcpToken,
+  extractBearerToken,
+  generateRandomMcpToken,
+  verifyMcpTokenConstantTime,
+} from './mcp-token';
 
 test('verifyPinValue matches exact PIN in constant time and rejects wrong/empty inputs', async () => {
   assert.equal(await verifyPinValue('4829', '4829'), true);
@@ -60,4 +66,28 @@ test('extractCookieValue parses nfa_pin_session cleanly from raw Cookie header',
 test('database schema stays minimal with exactly 4 tables', () => {
   assert.equal(CURRENT_SCHEMA_VERSION, 5);
   assert.deepEqual([...REQUIRED_TABLES], ['flows', 'tasks', 'boards', 'app_state']);
+});
+
+test('private MCP capability tokens are high-entropy, constant-time verified, and reject invalid tokens', () => {
+  const derivedA = deriveDefaultMcpToken('secret-key-a');
+  const derivedA2 = deriveDefaultMcpToken('secret-key-a');
+  const derivedB = deriveDefaultMcpToken('secret-key-b');
+  const randomA = generateRandomMcpToken();
+  const randomB = generateRandomMcpToken();
+
+  assert.ok(derivedA.startsWith('nfa_'));
+  assert.equal(derivedA.length, 36);
+  assert.equal(derivedA, derivedA2);
+  assert.notEqual(derivedA, derivedB);
+  assert.notEqual(randomA, randomB);
+  assert.equal(verifyMcpTokenConstantTime(derivedA, derivedA), true);
+  assert.equal(verifyMcpTokenConstantTime(derivedB, derivedA), false);
+  assert.equal(verifyMcpTokenConstantTime('', derivedA), false);
+  assert.equal(verifyMcpTokenConstantTime(null, derivedA), false);
+
+  const bearerReq = new Request('http://localhost:3000/mcp', {
+    headers: { Authorization: `Bearer ${derivedA}` },
+  });
+  assert.equal(extractBearerToken(bearerReq), derivedA);
+  assert.equal(extractBearerToken(new Request('http://localhost:3000/mcp')), null);
 });
