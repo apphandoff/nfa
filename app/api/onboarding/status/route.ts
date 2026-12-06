@@ -13,7 +13,7 @@ export async function GET(req: NextRequest) {
     {
       ...health,
       unlocked,
-      setupSql: health.needsSetup || health.needsUpgrade ? getSetupSql() : null,
+      setupSql: getSetupSql(),
     },
     { headers: { 'Cache-Control': 'no-store' } }
   );

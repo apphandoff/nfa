@@ -1,10 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { isAuthenticatedRequest, verifySameOrigin } from '@/lib/auth/pin';
-import {
-  isDocumentRecord,
-  toBoardRecordRow,
-  unwrapSnapshot,
-} from '@/lib/canvas/records-adapter';
+import { isDocumentRecord, unwrapSnapshot } from '@/lib/canvas/records-adapter';
 import {
   DEFAULT_TLDRAW_SCHEMA,
   type TLRecord,
@@ -23,6 +19,17 @@ const UUID_RE =
 function isMissingRelation(err: { code?: string } | null): boolean {
   if (!err) return false;
   return err.code === '42P01' || err.code === 'PGRST205' || err.code === '42703';
+}
+
+function parseRecordsMap(raw: unknown): Record<string, TLRecord> {
+  const store: Record<string, TLRecord> = {};
+  if (!raw || typeof raw !== 'object') return store;
+  for (const val of Object.values(raw as Record<string, unknown>)) {
+    if (isDocumentRecord(val)) {
+      store[val.id] = val;
+    }
+  }
+  return store;
 }
 
 export async function GET(
@@ -54,46 +61,32 @@ export async function GET(
     return NextResponse.json({ snapshot: null, updated_at: null, localOnly: true });
   }
 
-  const [boardRes, recordsRes] = await Promise.all([
-    supabase
-      .from('boards')
-      .select('id, schema, updated_at')
-      .eq('id', id)
-      .maybeSingle(),
-    supabase
-      .from('board_records')
-      .select('record_id, data')
-      .eq('board_id', id),
-  ]);
+  const { data, error } = await supabase
+    .from('boards')
+    .select('id, schema, records, updated_at')
+    .eq('id', id)
+    .maybeSingle();
 
-  if (isMissingRelation(boardRes.error) || isMissingRelation(recordsRes.error)) {
+  if (isMissingRelation(error)) {
     return NextResponse.json({ snapshot: null, updated_at: null, localOnly: true });
   }
 
-  if (boardRes.error || recordsRes.error) {
+  if (error) {
     return NextResponse.json({ error: 'failed to load board records' }, { status: 500 });
   }
 
-  if (!boardRes.data) {
+  if (!data) {
     return NextResponse.json({ snapshot: null, updated_at: null });
   }
 
-  const store: Record<string, TLRecord> = {};
-  for (const row of recordsRes.data ?? []) {
-    const rec = row.data as unknown;
-    if (isDocumentRecord(rec)) {
-      store[rec.id] = rec;
-    }
-  }
-
+  const store = parseRecordsMap(data.records);
   const schema =
-    boardRes.data.schema && typeof boardRes.data.schema === 'object'
-      ? (boardRes.data.schema as TLSchemaSerialized)
+    data.schema && typeof data.schema === 'object'
+      ? (data.schema as TLSchemaSerialized)
       : DEFAULT_TLDRAW_SCHEMA;
 
-  const snapshot =
-    Object.keys(store).length > 0 ? { store, schema } : null;
-  const updatedAt = (boardRes.data.updated_at as string | null) ?? null;
+  const snapshot = Object.keys(store).length > 0 ? { store, schema } : null;
+  const updatedAt = (data.updated_at as string | null) ?? null;
 
   setCachedBoardSnapshot(id, snapshot, updatedAt);
 
@@ -137,61 +130,37 @@ export async function POST(
 
   const nowIso = new Date().toISOString();
 
-  // Case 1: Full snapshot sync (e.g., offline recovery or duplicate)
+  // Case 1: Full snapshot sync
   if ('snapshot' in body && body.snapshot) {
     const snap = unwrapSnapshot(body.snapshot);
     if (!snap) {
       return NextResponse.json({ error: 'invalid snapshot' }, { status: 400 });
     }
 
-    const docs = Object.values(snap.store).filter(isDocumentRecord);
-    const keepIds = new Set(docs.map((r) => r.id));
+    const records: Record<string, TLRecord> = {};
+    for (const rec of Object.values(snap.store)) {
+      if (isDocumentRecord(rec)) {
+        records[rec.id] = rec;
+      }
+    }
 
-    // Fetch existing record_ids to prune removed ones cleanly
-    const existingRes = await supabase
-      .from('board_records')
-      .select('record_id')
-      .eq('board_id', id);
+    const { error } = await supabase
+      .from('boards')
+      .update({ schema: snap.schema, records, updated_at: nowIso })
+      .eq('id', id);
 
-    if (isMissingRelation(existingRes.error)) {
+    if (error && isMissingRelation(error)) {
       return NextResponse.json({ ok: true, localOnly: true, updated_at: nowIso });
     }
-
-    const staleIds = (existingRes.data ?? [])
-      .map((r) => r.record_id as string)
-      .filter((rid) => !keepIds.has(rid));
-
-    if (staleIds.length > 0) {
-      await supabase
-        .from('board_records')
-        .delete()
-        .eq('board_id', id)
-        .in('record_id', staleIds);
+    if (error) {
+      return NextResponse.json({ error: 'failed to save snapshot' }, { status: 500 });
     }
-
-    if (docs.length > 0) {
-      const rows = docs.map((rec) => toBoardRecordRow(id, rec));
-      const { error: upsertErr } = await supabase
-        .from('board_records')
-        .upsert(rows, { onConflict: 'board_id,record_id' });
-      if (upsertErr && isMissingRelation(upsertErr)) {
-        return NextResponse.json({ ok: true, localOnly: true, updated_at: nowIso });
-      }
-      if (upsertErr) {
-        return NextResponse.json({ error: 'failed to save snapshot' }, { status: 500 });
-      }
-    }
-
-    await supabase
-      .from('boards')
-      .update({ schema: snap.schema, updated_at: nowIso })
-      .eq('id', id);
 
     setCachedBoardSnapshot(id, snap, nowIso);
     return NextResponse.json({ ok: true, updated_at: nowIso });
   }
 
-  // Case 2: Incremental record diff (`added`, `updated`, `removed`, `schema`)
+  // Case 2: Incremental diff merged into boards.records
   const added = Array.isArray(body.added) ? body.added.filter(isDocumentRecord) : [];
   const updated = Array.isArray(body.updated)
     ? body.updated.filter(isDocumentRecord)
@@ -200,36 +169,43 @@ export async function POST(
     ? body.removed.filter((rid): rid is string => typeof rid === 'string' && rid.length > 0)
     : [];
 
-  const toUpsert = [...added, ...updated].map((rec) => toBoardRecordRow(id, rec));
+  const { data: currentRow, error: fetchErr } = await supabase
+    .from('boards')
+    .select('records, schema')
+    .eq('id', id)
+    .maybeSingle();
 
-  if (toUpsert.length > 0) {
-    const { error } = await supabase
-      .from('board_records')
-      .upsert(toUpsert, { onConflict: 'board_id,record_id' });
-    if (error && isMissingRelation(error)) {
-      return NextResponse.json({ ok: true, localOnly: true, updated_at: nowIso });
-    }
-    if (error) {
-      return NextResponse.json({ error: 'failed to upsert records' }, { status: 500 });
-    }
+  if (isMissingRelation(fetchErr)) {
+    return NextResponse.json({ ok: true, localOnly: true, updated_at: nowIso });
+  }
+  if (fetchErr) {
+    return NextResponse.json({ error: 'failed to load board' }, { status: 500 });
   }
 
-  if (removed.length > 0) {
-    const { error } = await supabase
-      .from('board_records')
-      .delete()
-      .eq('board_id', id)
-      .in('record_id', removed);
-    if (error && !isMissingRelation(error)) {
-      return NextResponse.json({ error: 'failed to remove records' }, { status: 500 });
-    }
+  const nextRecords = parseRecordsMap(currentRow?.records);
+  for (const rec of [...added, ...updated]) {
+    nextRecords[rec.id] = rec;
+  }
+  for (const rid of removed) {
+    delete nextRecords[rid];
   }
 
-  const boardPatch: Record<string, unknown> = { updated_at: nowIso };
+  const boardPatch: Record<string, unknown> = {
+    records: nextRecords,
+    updated_at: nowIso,
+  };
   if (body.schema && typeof body.schema === 'object') {
     boardPatch.schema = body.schema;
   }
-  await supabase.from('boards').update(boardPatch).eq('id', id);
+
+  const { error: saveErr } = await supabase
+    .from('boards')
+    .update(boardPatch)
+    .eq('id', id);
+
+  if (saveErr && !isMissingRelation(saveErr)) {
+    return NextResponse.json({ error: 'failed to save records' }, { status: 500 });
+  }
 
   invalidateBoardCache(id);
   return NextResponse.json({ ok: true, updated_at: nowIso });

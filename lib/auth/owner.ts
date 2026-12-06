@@ -1,5 +1,4 @@
 import type { NextRequest } from 'next/server';
-import { verifyOAuthToken } from '@/lib/auth/oauth';
 import { hasValidPinSession } from '@/lib/auth/pin';
 import { hasFullServerSupabaseConfig } from '@/lib/env';
 
@@ -9,7 +8,7 @@ export interface AuthenticatedOwner {
 }
 
 export type OwnerAuthResult =
-  | { ok: true; user: AuthenticatedOwner; method: 'bearer' | 'pin' }
+  | { ok: true; user: AuthenticatedOwner; method: 'pin' }
   | {
       ok: false;
       status: 401 | 403 | 503;
@@ -18,7 +17,7 @@ export type OwnerAuthResult =
     };
 
 /**
- * Pure case-insensitive email match helper (kept exported for backwards compatibility/tests).
+ * Pure case-insensitive email match helper (kept exported for tests).
  */
 export function isOwnerEmailMatch(
   candidateEmail: string | null | undefined,
@@ -60,14 +59,8 @@ export function getOriginFromRequest(req: Request | NextRequest): string {
 
 /**
  * Verifies same-origin for cookie-authenticated browser mutations (CSRF protection).
- * Bearer-authenticated requests are exempt from browser CSRF checks.
  */
 export function verifySameOrigin(req: Request): boolean {
-  const authHeader = req.headers.get('authorization');
-  if (authHeader && /^Bearer\s+\S+/i.test(authHeader)) {
-    return true;
-  }
-
   const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
   if (secFetchSite === 'same-origin') return true;
   if (secFetchSite === 'cross-site') return false;
@@ -91,59 +84,12 @@ export function verifySameOrigin(req: Request): boolean {
 }
 
 /**
- * Verifies a self-contained nfa OAuth 2.1 Bearer access token.
- */
-export async function verifyOwnerBearerToken(
-  token: string
-): Promise<OwnerAuthResult> {
-  if (!hasFullServerSupabaseConfig()) {
-    return {
-      ok: false,
-      status: 503,
-      reason: 'unconfigured',
-      message: 'Supabase environment variables must be configured.',
-    };
-  }
-
-  const verified = await verifyOAuthToken(token, 'access');
-  if (!verified) {
-    return {
-      ok: false,
-      status: 401,
-      reason: 'unauthenticated',
-      message: 'Invalid or expired access token.',
-    };
-  }
-
-  return {
-    ok: true,
-    method: 'bearer',
-    user: { id: verified.sub, email: 'owner' },
-  };
-}
-
-/**
- * Verifies the current request via OAuth 2.1 Bearer token (for MCP) OR signed PIN session cookie (for web app).
+ * Verifies browser API requests via signed PIN session cookie.
  */
 export async function getAuthenticatedOwner(
-  req?: Request | NextRequest,
-  options?: { allowPinSession?: boolean }
+  req?: Request | NextRequest
 ): Promise<OwnerAuthResult> {
-  const authHeader = req?.headers.get('authorization')?.trim() ?? '';
-  if (authHeader.toLowerCase().startsWith('bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (!token) {
-      return {
-        ok: false,
-        status: 401,
-        reason: 'unauthenticated',
-        message: 'Missing bearer token.',
-      };
-    }
-    return verifyOwnerBearerToken(token);
-  }
-
-  if (options?.allowPinSession !== false && (await hasValidPinSession(req))) {
+  if (await hasValidPinSession(req)) {
     return {
       ok: true,
       method: 'pin',
@@ -160,7 +106,7 @@ export async function getAuthenticatedOwner(
       status: 503,
       reason: 'unconfigured',
       message:
-        'Set SUPABASE_PROJECT_URL, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY in .env.',
+        'Set SUPABASE_PROJECT_URL, SUPABASE_PUBLISHABLE_KEY, SUPABASE_SECRET_KEY, and APP_PIN in .env.',
     };
   }
 
@@ -173,7 +119,7 @@ export async function getAuthenticatedOwner(
 }
 
 /**
- * Builds the RFC 9728 WWW-Authenticate header for 401 MCP responses.
+ * Kept exported for backwards-compatible helper tests.
  */
 export function buildMcpWwwAuthenticate(origin: string): string {
   return `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`;

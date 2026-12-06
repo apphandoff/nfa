@@ -77,9 +77,16 @@ export interface NfaMcpRepository {
   >;
 }
 
+interface StoredHistoryEntry {
+  version: number;
+  summary: string;
+  cards: unknown[];
+  edges: unknown[];
+  createdAt: string;
+}
+
 /**
- * Production repository backed by Supabase Postgres (`flows`, `flow_versions`,
- * `flow_accounts`, `flow_taste`, `flow_taste_versions`, `mcp_requests`).
+ * Production repository backed by the 4-table Supabase schema (`flows` + `app_state`).
  */
 export class SupabaseMcpRepository implements NfaMcpRepository {
   private getClient() {
@@ -103,6 +110,14 @@ export class SupabaseMcpRepository implements NfaMcpRepository {
       updatedAt: row.updated_at,
       deletedAt: typeof row.deleted_at === 'string' ? row.deleted_at : null,
     });
+  }
+
+  private parseHistory(raw: unknown): StoredHistoryEntry[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (item): item is StoredHistoryEntry =>
+        Boolean(item && typeof item === 'object' && typeof (item as { version?: unknown }).version === 'number')
+    );
   }
 
   async listFlows(): Promise<FlowProject[]> {
@@ -141,39 +156,39 @@ export class SupabaseMcpRepository implements NfaMcpRepository {
     const supabase = this.getClient();
     const existing = await this.listFlows();
     const nextPosition = (existing.length + 1) * 1000;
+    const minCards = flow.cards.map(toMinimalCardJson);
+    const minEdges = flow.edges.map((e) => ({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+    }));
+
+    const initialHistory: StoredHistoryEntry[] = [
+      {
+        version: flow.version ?? 1,
+        summary,
+        cards: minCards,
+        edges: minEdges,
+        createdAt: flow.createdAt,
+      },
+    ];
 
     const { error } = await supabase.from('flows').insert({
       id: flow.id,
       name: flow.name,
       slug: flow.slug,
-      cards: flow.cards.map(toMinimalCardJson),
-      edges: flow.edges.map((e) => ({
-        id: e.id,
-        source: e.source,
-        target: e.target,
-      })),
+      cards: minCards,
+      edges: minEdges,
       viewport: flow.viewport,
       position: nextPosition,
       version: flow.version ?? 1,
+      history: initialHistory,
       created_at: flow.createdAt,
       updated_at: flow.updatedAt,
       deleted_at: null,
     });
 
     if (error) throw new Error(error.message);
-
-    await supabase.from('flow_versions').insert({
-      flow_id: flow.id,
-      version: flow.version ?? 1,
-      cards: flow.cards.map(toMinimalCardJson),
-      edges: flow.edges.map((e) => ({
-        id: e.id,
-        source: e.source,
-        target: e.target,
-      })),
-      summary,
-    });
-
     return flow;
   }
 
@@ -186,21 +201,27 @@ export class SupabaseMcpRepository implements NfaMcpRepository {
     const prevVersion = params.previous.version ?? 1;
     const nextVersion = prevVersion + 1;
 
-    // Record pre-change snapshot for undo_change
-    await supabase.from('flow_versions').upsert(
-      {
-        flow_id: params.previous.id,
-        version: prevVersion,
-        cards: params.previous.cards.map(toMinimalCardJson),
-        edges: params.previous.edges.map((e) => ({
-          id: e.id,
-          source: e.source,
-          target: e.target,
-        })),
-        summary: params.summary,
-      },
-      { onConflict: 'flow_id,version' }
+    const { data: existingRow } = await supabase
+      .from('flows')
+      .select('history')
+      .eq('id', params.previous.id)
+      .maybeSingle();
+
+    const history = this.parseHistory(existingRow?.history).filter(
+      (h) => h.version !== prevVersion
     );
+    history.push({
+      version: prevVersion,
+      summary: params.summary,
+      cards: params.previous.cards.map(toMinimalCardJson),
+      edges: params.previous.edges.map((e) => ({
+        id: e.id,
+        source: e.source,
+        target: e.target,
+      })),
+      createdAt: params.previous.updatedAt,
+    });
+    const trimmedHistory = history.slice(-30);
 
     const updatedAt = new Date().toISOString();
     const { data, error } = await supabase
@@ -216,6 +237,7 @@ export class SupabaseMcpRepository implements NfaMcpRepository {
         })),
         viewport: params.next.viewport,
         version: nextVersion,
+        history: trimmedHistory,
         updated_at: updatedAt,
       })
       .eq('id', params.next.id)
@@ -254,87 +276,113 @@ export class SupabaseMcpRepository implements NfaMcpRepository {
 
   async popLatestFlowSnapshot(flowId: string): Promise<FlowSnapshot | null> {
     const supabase = this.getClient();
-    const current = await this.getFlowById(flowId);
-    if (!current) return null;
-
     const { data, error } = await supabase
-      .from('flow_versions')
-      .select('id, version, cards, edges, summary, created_at')
-      .eq('flow_id', flowId)
-      .lt('version', current.version ?? 1)
-      .order('version', { ascending: false })
-      .limit(1)
+      .from('flows')
+      .select('id, name, slug, cards, edges, viewport, version, history, created_at, updated_at')
+      .eq('id', flowId)
+      .is('deleted_at', null)
       .maybeSingle();
 
     if (error) throw new Error(error.message);
     if (!data) return null;
 
-    // Remove the popped snapshot so repeated undo steps walk further back cleanly
-    await supabase.from('flow_versions').delete().eq('id', data.id);
+    const current = this.mapRow(data as Record<string, unknown>);
+    if (!current) return null;
+
+    const curVer = current.version ?? 1;
+    const history = this.parseHistory(data.history);
+    let bestIdx = -1;
+    let bestVer = -1;
+    for (let i = 0; i < history.length; i += 1) {
+      if (history[i]!.version < curVer && history[i]!.version > bestVer) {
+        bestVer = history[i]!.version;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) return null;
+
+    const [popped] = history.splice(bestIdx, 1);
+    await supabase
+      .from('flows')
+      .update({ history })
+      .eq('id', flowId);
 
     const migrated = migrateFlowProject({
       ...current,
-      cards: data.cards,
-      edges: data.edges,
+      cards: popped!.cards,
+      edges: popped!.edges,
     });
 
     return {
-      version: Number(data.version),
-      summary: typeof data.summary === 'string' ? data.summary : '',
+      version: Number(popped!.version),
+      summary: typeof popped!.summary === 'string' ? popped!.summary : '',
       cards: migrated?.cards ?? [],
       edges: migrated?.edges ?? [],
       createdAt:
-        typeof data.created_at === 'string'
-          ? data.created_at
+        typeof popped!.createdAt === 'string'
+          ? popped!.createdAt
           : new Date().toISOString(),
     };
   }
 
-  async listAccounts(): Promise<string[]> {
+  private async readFlowsMeta(): Promise<{ accounts: string[]; activeFlowId: string | null }> {
     const supabase = this.getClient();
-    const [accRes, flows] = await Promise.all([
-      supabase.from('flow_accounts').select('name').order('name', { ascending: true }),
-      this.listFlows(),
-    ]);
-    const fromTable =
-      !accRes.error && Array.isArray(accRes.data)
-        ? accRes.data
-            .map((r) => (typeof r.name === 'string' ? r.name : ''))
-            .filter(Boolean)
-        : [];
-    return collectAccounts(flows, fromTable).sort();
+    const { data } = await supabase
+      .from('app_state')
+      .select('value')
+      .eq('key', 'flows_meta')
+      .maybeSingle();
+    const val = (data?.value as { accounts?: unknown; activeFlowId?: unknown } | null) ?? {};
+    const accounts = Array.isArray(val.accounts)
+      ? val.accounts.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+      : [];
+    const activeFlowId = typeof val.activeFlowId === 'string' ? val.activeFlowId : null;
+    return { accounts, activeFlowId };
+  }
+
+  private async writeFlowsMeta(meta: { accounts: string[]; activeFlowId: string | null }) {
+    const supabase = this.getClient();
+    const { error } = await supabase.from('app_state').upsert(
+      {
+        key: 'flows_meta',
+        value: meta,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+    if (error) throw new Error(error.message);
+  }
+
+  async listAccounts(): Promise<string[]> {
+    const [meta, flows] = await Promise.all([this.readFlowsMeta(), this.listFlows()]);
+    return collectAccounts(flows, meta.accounts).sort();
   }
 
   async createAccount(name: string): Promise<string> {
-    const supabase = this.getClient();
-    const { error } = await supabase
-      .from('flow_accounts')
-      .upsert({ name }, { onConflict: 'name' });
-    if (error) throw new Error(error.message);
+    const meta = await this.readFlowsMeta();
+    const next = Array.from(new Set([...meta.accounts, name])).sort();
+    await this.writeFlowsMeta({ ...meta, accounts: next });
     return name;
   }
 
   async deleteAccount(name: string): Promise<boolean> {
-    const supabase = this.getClient();
-    const { data, error } = await supabase
-      .from('flow_accounts')
-      .delete()
-      .eq('name', name)
-      .select('name')
-      .maybeSingle();
-    if (error) throw new Error(error.message);
-    return Boolean(data?.name);
+    const meta = await this.readFlowsMeta();
+    if (!meta.accounts.includes(name)) return false;
+    const next = meta.accounts.filter((a) => a !== name);
+    await this.writeFlowsMeta({ ...meta, accounts: next });
+    return true;
   }
 
   async getIdempotentResult<T>(requestId: string): Promise<T | null> {
     const supabase = this.getClient();
-    const { data, error } = await supabase
-      .from('mcp_requests')
-      .select('response')
-      .eq('request_id', requestId)
+    const { data } = await supabase
+      .from('app_state')
+      .select('value')
+      .eq('key', 'mcp_requests')
       .maybeSingle();
-    if (error || !data) return null;
-    return data.response as T;
+    const map =
+      (data?.value as Record<string, { response?: T }> | null) ?? {};
+    return map[requestId]?.response ?? null;
   }
 
   async saveIdempotentResult(
@@ -343,13 +391,40 @@ export class SupabaseMcpRepository implements NfaMcpRepository {
     response: unknown
   ): Promise<void> {
     const supabase = this.getClient();
-    await supabase.from('mcp_requests').upsert(
-      {
-        request_id: requestId,
-        tool_name: toolName,
-        response,
-      },
-      { onConflict: 'request_id' }
+    const { data } = await supabase
+      .from('app_state')
+      .select('value')
+      .eq('key', 'mcp_requests')
+      .maybeSingle();
+
+    const map =
+      data?.value && typeof data.value === 'object'
+        ? { ...(data.value as Record<string, { toolName: string; response: unknown; createdAt: string }>) }
+        : {};
+
+    map[requestId] = {
+      toolName,
+      response,
+      createdAt: new Date().toISOString(),
+    };
+
+    // Keep latest 200 idempotent request receipts
+    const entries = Object.entries(map);
+    if (entries.length > 200) {
+      entries.sort((a, b) =>
+        (b[1]?.createdAt ?? '').localeCompare(a[1]?.createdAt ?? '')
+      );
+      const pruned = Object.fromEntries(entries.slice(0, 200));
+      await supabase.from('app_state').upsert(
+        { key: 'mcp_requests', value: pruned, updated_at: new Date().toISOString() },
+        { onConflict: 'key' }
+      );
+      return;
+    }
+
+    await supabase.from('app_state').upsert(
+      { key: 'mcp_requests', value: map, updated_at: new Date().toISOString() },
+      { onConflict: 'key' }
     );
   }
 
@@ -484,11 +559,10 @@ export class MemoryMcpRepository implements NfaMcpRepository {
     if (!list || list.length === 0) return null;
     const current = this.flows.get(flowId);
     const curVer = current?.version ?? 1;
-    // Pop the most recent snapshot strictly older than current version
     for (let i = list.length - 1; i >= 0; i -= 1) {
-      if (list[i].version < curVer) {
+      if (list[i]!.version < curVer) {
         const [snap] = list.splice(i, 1);
-        return structuredClone(snap);
+        return structuredClone(snap!);
       }
     }
     return null;

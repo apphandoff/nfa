@@ -28,17 +28,22 @@ function getCurrentPinSigningSecret(): string | null {
   return buildPinSigningSecret(secretKey);
 }
 
+export function getExpectedPinLength(): 4 | 6 {
+  return getAppPin().length === 6 ? 6 : 4;
+}
+
 /**
- * Reads the salted PBKDF2 PIN hash stored in Supabase `app_meta` (key = 'app_pin_hash').
+ * Optional fallback: reads a PBKDF2 PIN hash from `app_state` (key = 'pin')
+ * when APP_PIN is not set in `.env`.
  */
 export async function getStoredPinHash(): Promise<string | null> {
   const admin = getSupabaseAdmin();
   if (!admin) return null;
   try {
     const { data, error } = await admin
-      .from('app_meta')
+      .from('app_state')
       .select('value')
-      .eq('key', 'app_pin_hash')
+      .eq('key', 'pin')
       .maybeSingle();
     if (error || !data) return null;
     const hash = (data.value as { hash?: unknown } | null)?.hash;
@@ -54,29 +59,27 @@ export async function isPinConfigured(): Promise<boolean> {
   return Boolean(stored);
 }
 
-/**
- * Saves a newly chosen 4-digit PIN (salted PBKDF2-SHA256) into Supabase `app_meta`.
- */
 export async function savePinToDatabase(
   pin: string
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const clean = pin.trim();
-  if (!/^\d{4}$/.test(clean)) {
-    return { ok: false, error: 'PIN must be exactly 4 digits.' };
+  if (!/^\d{4}$|^\d{6}$/.test(clean)) {
+    return { ok: false, error: 'PIN must be 4 or 6 digits.' };
   }
   const admin = getSupabaseAdmin();
   if (!admin) {
     return {
       ok: false,
-      error: 'Configure SUPABASE_PROJECT_URL, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY first.',
+      error: 'Configure your Supabase environment variables first.',
     };
   }
   const hash = await hashPinForStorage(clean);
-  const { error } = await admin.from('app_meta').upsert(
+  const now = new Date().toISOString();
+  const { error } = await admin.from('app_state').upsert(
     {
-      key: 'app_pin_hash',
-      value: { hash, updated_at: new Date().toISOString() },
-      updated_at: new Date().toISOString(),
+      key: 'pin',
+      value: { hash, updatedAt: now },
+      updated_at: now,
     },
     { onConflict: 'key' }
   );
@@ -87,20 +90,21 @@ export async function savePinToDatabase(
 }
 
 /**
- * Verifies a candidate PIN against the DB-stored PBKDF2 hash (preferred) or optional APP_PIN env override.
+ * Verifies a candidate PIN. `APP_PIN` from `.env` is always primary;
+ * falls back to `app_state.pin` if `APP_PIN` is not set.
  */
 export async function verifyConfiguredPin(candidate: string): Promise<boolean> {
   const clean = candidate.trim();
   if (!clean) return false;
 
-  const storedHash = await getStoredPinHash();
-  if (storedHash) {
-    return verifyStoredPinHash(clean, storedHash);
-  }
-
   const envPin = getAppPin();
   if (envPin) {
     return verifyPinValue(clean, envPin);
+  }
+
+  const storedHash = await getStoredPinHash();
+  if (storedHash) {
+    return verifyStoredPinHash(clean, storedHash);
   }
 
   return false;
@@ -135,17 +139,8 @@ export async function hasValidPinSession(
   return verifyPinSessionToken(token, secret);
 }
 
-/**
- * Checks whether a browser or API request is authenticated via a valid PIN session cookie
- * or OAuth 2.1 Bearer token.
- */
 export async function isAuthenticatedRequest(
   req: NextRequest
 ): Promise<boolean> {
-  if (await hasValidPinSession(req)) {
-    return true;
-  }
-  const { getAuthenticatedOwner } = await import('@/lib/auth/owner');
-  const result = await getAuthenticatedOwner(req);
-  return result.ok;
+  return hasValidPinSession(req);
 }

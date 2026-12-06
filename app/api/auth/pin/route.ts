@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { verifySameOrigin } from '@/lib/auth/owner';
 import {
   createPinSessionToken,
+  getExpectedPinLength,
   hasValidPinSession,
   isPinConfigured,
   PIN_SESSION_COOKIE,
@@ -9,7 +10,7 @@ import {
   savePinToDatabase,
   verifyConfiguredPin,
 } from '@/lib/auth/pin';
-import { hasFullServerSupabaseConfig } from '@/lib/env';
+import { hasAppPin, hasFullServerSupabaseConfig } from '@/lib/env';
 
 function attachPinCookie(res: NextResponse, token: string) {
   res.cookies.set(PIN_SESSION_COOKIE, token, {
@@ -23,6 +24,7 @@ function attachPinCookie(res: NextResponse, token: string) {
 
 export async function GET(req: NextRequest) {
   const configured = hasFullServerSupabaseConfig();
+  const envPinManaged = hasAppPin();
   const [hasPin, unlocked] = await Promise.all([
     isPinConfigured(),
     hasValidPinSession(req),
@@ -33,6 +35,8 @@ export async function GET(req: NextRequest) {
       configured,
       hasPin,
       unlocked,
+      pinLength: getExpectedPinLength(),
+      envPinManaged,
     },
     { headers: { 'Cache-Control': 'no-store' } }
   );
@@ -54,40 +58,21 @@ export async function POST(req: NextRequest) {
     body.action === 'setup' || body.action === 'change' ? body.action : 'verify';
   const pin = typeof body.pin === 'string' ? body.pin.trim() : '';
 
-  if (!/^\d{4}$/.test(pin)) {
+  if (!/^\d{4}$|^\d{6}$/.test(pin)) {
     return NextResponse.json(
       { error: 'Enter a 4-digit PIN.' },
       { status: 400 }
     );
   }
 
-  if (action === 'setup') {
-    const alreadySet = await isPinConfigured();
-    if (alreadySet) {
+  if (action === 'setup' || action === 'change') {
+    if (hasAppPin()) {
       return NextResponse.json(
-        { error: 'A PIN is already set. Unlock with your existing PIN.' },
+        { error: 'PIN is managed by APP_PIN in your .env file.' },
         { status: 409 }
       );
     }
-    const saved = await savePinToDatabase(pin);
-    if (!saved.ok) {
-      return NextResponse.json({ error: saved.error }, { status: 500 });
-    }
-    const token = await createPinSessionToken();
-    if (!token) {
-      return NextResponse.json(
-        { error: 'Could not create PIN session.' },
-        { status: 500 }
-      );
-    }
-    const res = NextResponse.json({ ok: true });
-    attachPinCookie(res, token);
-    return res;
-  }
-
-  if (action === 'change') {
-    const unlocked = await hasValidPinSession(req);
-    if (!unlocked) {
+    if (action === 'change' && !(await hasValidPinSession(req))) {
       return NextResponse.json({ error: 'Unlock required.' }, { status: 401 });
     }
     const saved = await savePinToDatabase(pin);
@@ -100,11 +85,10 @@ export async function POST(req: NextRequest) {
     return res;
   }
 
-  // Default: verify existing PIN
   const configured = await isPinConfigured();
   if (!configured) {
     return NextResponse.json(
-      { error: 'No PIN set yet. Complete setup first.', needsSetup: true },
+      { error: 'Add APP_PIN in .env to unlock nfa.', needsSetup: true },
       { status: 409 }
     );
   }

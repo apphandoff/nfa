@@ -20,7 +20,7 @@ async function hasValidPinCookieInProxy(request: NextRequest): Promise<boolean> 
 
 /**
  * Next.js proxy/middleware PIN gate.
- * CRITICAL: Never redirects `/mcp` or `/.well-known/*` or `/api/*`.
+ * CRITICAL: Never redirects `/mcp` or `/api/*`.
  */
 export async function updateSession(request: NextRequest) {
   const { pathname, searchParams } = request.nextUrl;
@@ -28,8 +28,8 @@ export async function updateSession(request: NextRequest) {
   if (
     pathname === '/mcp' ||
     pathname.startsWith('/mcp/') ||
-    pathname.startsWith('/.well-known/') ||
-    pathname.startsWith('/api/')
+    pathname.startsWith('/api/') ||
+    pathname.startsWith('/.well-known/')
   ) {
     return NextResponse.next({ request });
   }
@@ -54,9 +54,7 @@ export async function updateSession(request: NextRequest) {
   }
 
   const isPublicEntryPath =
-    pathname === '/onboarding' ||
-    pathname === '/login' ||
-    pathname === '/oauth/consent';
+    pathname === '/onboarding' || pathname === '/login';
 
   if (!hasFullServerSupabaseConfig() && !getAppPin()) {
     if (isPublicEntryPath) {

@@ -24,16 +24,16 @@ export async function GET(req: NextRequest) {
   }
 
   const { data, error } = await supabase
-    .from('personal_settings')
-    .select('data')
-    .eq('key', 'owner')
+    .from('app_state')
+    .select('value')
+    .eq('key', 'settings')
     .maybeSingle();
 
   if (error && isMissingRelation(error)) {
     return NextResponse.json({ settings: DEFAULT_USER_SETTINGS, localOnly: true });
   }
 
-  const remote = (data?.data as Partial<UserSettingsData> | null) ?? {};
+  const remote = (data?.value as Partial<UserSettingsData> | null) ?? {};
   return NextResponse.json({
     settings: {
       ...DEFAULT_USER_SETTINGS,
@@ -84,10 +84,14 @@ export async function PUT(req: NextRequest) {
     tasksWidth,
   };
 
-  const { error } = await supabase.from('personal_settings').upsert({
-    key: 'owner',
-    data: payload,
-  });
+  const { error } = await supabase.from('app_state').upsert(
+    {
+      key: 'settings',
+      value: payload,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'key' }
+  );
 
   if (error && isMissingRelation(error)) {
     return NextResponse.json({ ok: true, localOnly: true });

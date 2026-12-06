@@ -1,7 +1,7 @@
 /**
  * Server-side environment accessors.
- * Only SUPABASE_PROJECT_URL, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY are required.
- * No NEXT_PUBLIC_* or email env vars are needed.
+ * Only 4 env vars: SUPABASE_PROJECT_URL, SUPABASE_PUBLISHABLE_KEY, SUPABASE_SECRET_KEY, APP_PIN.
+ * Zero NEXT_PUBLIC_* or email env vars.
  */
 export function getSupabaseUrl(): string {
   if (typeof window !== 'undefined') return '';
@@ -18,13 +18,6 @@ export function getSupabaseSecretKey(): string {
     throw new Error('getSupabaseSecretKey cannot be called in the browser');
   }
   return (process.env.SUPABASE_SECRET_KEY ?? '').trim();
-}
-
-export function getOwnerEmail(): string {
-  if (typeof window !== 'undefined') {
-    throw new Error('getOwnerEmail cannot be called in the browser');
-  }
-  return (process.env.OWNER_EMAIL ?? '').trim().toLowerCase();
 }
 
 export function getAppPin(): string {
@@ -53,5 +46,6 @@ export function getMissingServerEnv(): string[] {
   if (!getSupabaseUrl()) missing.push('SUPABASE_PROJECT_URL');
   if (!getSupabasePublishableKey()) missing.push('SUPABASE_PUBLISHABLE_KEY');
   if (!getSupabaseSecretKey()) missing.push('SUPABASE_SECRET_KEY');
+  if (!getAppPin()) missing.push('APP_PIN');
   return missing;
 }

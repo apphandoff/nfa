@@ -29,7 +29,13 @@ export interface FlowTasteVersionSummary {
   content: string;
 }
 
-// Dev-preview in-memory state when running locally without a Supabase project
+interface StoredTasteBlob {
+  content?: string;
+  version?: number;
+  updatedAt?: string;
+  history?: FlowTasteVersionSummary[];
+}
+
 const globalTaste = globalThis as unknown as {
   __nfaDevTaste?: {
     current: FlowTasteRecord;
@@ -81,8 +87,7 @@ export function loadNfaFlowsSkill(): {
 }
 
 /**
- * Reads `flow-taste` fresh from Supabase on every call so agent/settings updates
- * immediately reflect in `skills/list`, `skills/get`, and `resources/read`.
+ * Reads `flow-taste` + version history fresh from `app_state` (key = 'flow_taste').
  */
 export async function readFlowTaste(options?: {
   useDevMemory?: boolean;
@@ -101,33 +106,27 @@ export async function readFlowTaste(options?: {
     };
   }
 
-  const [currentRes, historyRes] = await Promise.all([
-    admin
-      .from('flow_taste')
-      .select('content, version, updated_at')
-      .eq('id', 'default')
-      .maybeSingle(),
-    admin
-      .from('flow_taste_versions')
-      .select('version, summary, content, created_at')
-      .order('version', { ascending: false })
-      .limit(30),
-  ]);
+  const { data } = await admin
+    .from('app_state')
+    .select('value, updated_at')
+    .eq('key', 'flow_taste')
+    .maybeSingle();
 
+  const blob = (data?.value as StoredTasteBlob | null) ?? {};
   const rawContent =
-    typeof currentRes.data?.content === 'string' &&
-    currentRes.data.content.trim().length > 0
-      ? currentRes.data.content
+    typeof blob.content === 'string' && blob.content.trim().length > 0
+      ? blob.content
       : DEFAULT_FLOW_TASTE;
 
   const validated = validateSkillMarkdown(rawContent, FLOW_TASTE_NAME);
   const safeContent = validated.ok ? rawContent : DEFAULT_FLOW_TASTE;
-  const version =
-    typeof currentRes.data?.version === 'number' ? currentRes.data.version : 1;
+  const version = typeof blob.version === 'number' ? blob.version : 1;
   const updatedAt =
-    typeof currentRes.data?.updated_at === 'string'
-      ? currentRes.data.updated_at
-      : new Date().toISOString();
+    typeof blob.updatedAt === 'string'
+      ? blob.updatedAt
+      : typeof data?.updated_at === 'string'
+        ? data.updated_at
+        : new Date().toISOString();
 
   const record: FlowTasteRecord = {
     content: safeContent,
@@ -137,16 +136,14 @@ export async function readFlowTaste(options?: {
     sha256: sha256Hex(safeContent),
   };
 
-  const history: FlowTasteVersionSummary[] = Array.isArray(historyRes.data)
-    ? historyRes.data.map((row) => ({
-        version: Number(row.version),
-        summary: typeof row.summary === 'string' ? row.summary : '',
-        content: typeof row.content === 'string' ? row.content : '',
-        createdAt:
-          typeof row.created_at === 'string'
-            ? row.created_at
-            : new Date().toISOString(),
-      }))
+  const history: FlowTasteVersionSummary[] = Array.isArray(blob.history)
+    ? blob.history
+        .filter(
+          (row): row is FlowTasteVersionSummary =>
+            Boolean(row && typeof row.version === 'number' && typeof row.content === 'string')
+        )
+        .sort((a, b) => b.version - a.version)
+        .slice(0, 30)
     : [];
 
   return {
@@ -166,7 +163,7 @@ export async function saveFlowTaste(params: {
   | { ok: true; record: FlowTasteRecord }
   | { ok: false; status: number; error: string }
 > {
-  const { record: current } = await readFlowTaste({
+  const { record: current, history: existingHistory } = await readFlowTaste({
     useDevMemory: params.useDevMemory,
   });
 
@@ -209,7 +206,6 @@ export async function saveFlowTaste(params: {
   const admin = params.useDevMemory ? null : getSupabaseAdmin();
   if (!admin) {
     const dev = getDevTasteState();
-    // Preserve prior version if not yet recorded
     if (!dev.history.some((h) => h.version === current.version)) {
       dev.history.push({
         version: current.version,
@@ -234,42 +230,43 @@ export async function saveFlowTaste(params: {
     return { ok: true, record: dev.current };
   }
 
-  // Save prior snapshot into flow_taste_versions if missing, then update current & record new version
-  await admin.from('flow_taste_versions').upsert(
-    {
+  const nextHistory: FlowTasteVersionSummary[] = [...existingHistory];
+  if (!nextHistory.some((h) => h.version === current.version)) {
+    nextHistory.push({
       version: current.version,
-      content: current.content,
       summary: 'Saved snapshot',
-      created_at: current.updatedAt,
-    },
-    { onConflict: 'version', ignoreDuplicates: true }
-  );
+      createdAt: current.updatedAt,
+      content: current.content,
+    });
+  }
+  nextHistory.push({
+    version: nextVersion,
+    summary: cleanSummary,
+    createdAt: now,
+    content: nextContent,
+  });
 
-  const { error: updateError } = await admin
-    .from('flow_taste')
-    .upsert(
-      {
-        id: 'default',
+  const trimmedHistory = nextHistory
+    .sort((a, b) => b.version - a.version)
+    .slice(0, 30);
+
+  const { error: updateError } = await admin.from('app_state').upsert(
+    {
+      key: 'flow_taste',
+      value: {
         content: nextContent,
         version: nextVersion,
-        updated_at: now,
+        updatedAt: now,
+        history: trimmedHistory,
       },
-      { onConflict: 'id' }
-    );
+      updated_at: now,
+    },
+    { onConflict: 'key' }
+  );
 
   if (updateError) {
     return { ok: false, status: 500, error: updateError.message };
   }
-
-  await admin.from('flow_taste_versions').upsert(
-    {
-      version: nextVersion,
-      content: nextContent,
-      summary: cleanSummary,
-      created_at: now,
-    },
-    { onConflict: 'version' }
-  );
 
   return {
     ok: true,

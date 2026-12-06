@@ -426,8 +426,26 @@ function SettingsContent() {
 }
 
 function ChangePinCard() {
+  const [envManaged, setEnvManaged] = useState(true);
   const [open, setOpen] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/pin', { credentials: 'same-origin', cache: 'no-store' })
+      .then((res) =>
+        res.ok ? (res.json() as Promise<{ envPinManaged?: boolean }>) : null
+      )
+      .then((data) => {
+        if (active && data) {
+          setEnvManaged(Boolean(data.envPinManaged));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSaveNewPin(code: string): Promise<boolean> {
     const res = await fetch('/api/auth/pin', {
@@ -447,24 +465,28 @@ function ChangePinCard() {
             Access PIN
           </h2>
           <p className="mt-0.5 text-[13.5px] text-[#64646E]">
-            {savedNotice
-              ? 'Your 4-digit PIN has been updated.'
-              : '4-digit PIN used to unlock nfa and approve MCP clients.'}
+            {envManaged
+              ? 'Managed by APP_PIN in your .env / Vercel environment variables.'
+              : savedNotice
+                ? 'Your 4-digit PIN has been updated.'
+                : '4-digit PIN used to unlock nfa.'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            setSavedNotice(false);
-            setOpen((v) => !v);
-          }}
-          className="cursor-pointer rounded-[11px] bg-[#F2F2F6] px-3.5 py-1.5 text-[13px] font-medium text-[#1A1A1C] transition-colors hover:bg-[#E7E7EE]"
-        >
-          {open ? 'Cancel' : 'Change PIN'}
-        </button>
+        {!envManaged && (
+          <button
+            type="button"
+            onClick={() => {
+              setSavedNotice(false);
+              setOpen((v) => !v);
+            }}
+            className="cursor-pointer rounded-[11px] bg-[#F2F2F6] px-3.5 py-1.5 text-[13px] font-medium text-[#1A1A1C] transition-colors hover:bg-[#E7E7EE]"
+          >
+            {open ? 'Cancel' : 'Change PIN'}
+          </button>
+        )}
       </div>
 
-      {open && (
+      {!envManaged && open && (
         <div className="mt-5 flex flex-col items-center border-t border-[#1A1A1C]/[0.06] pt-5">
           <p className="mb-4 text-[13px] text-[#64646E]">Enter your new 4-digit PIN</p>
           <Otp

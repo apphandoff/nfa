@@ -24,19 +24,15 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ flows: null, accounts: null, localOnly: true });
   }
 
-  const [flowsRes, accountsRes, metaRes] = await Promise.all([
+  const [flowsRes, metaRes] = await Promise.all([
     supabase
       .from('flows')
       .select('id, name, slug, cards, edges, viewport, version, created_at, updated_at, deleted_at')
       .is('deleted_at', null)
       .order('position', { ascending: true }),
     supabase
-      .from('flow_accounts')
-      .select('name')
-      .order('name', { ascending: true }),
-    supabase
-      .from('personal_settings')
-      .select('data')
+      .from('app_state')
+      .select('value')
       .eq('key', 'flows_meta')
       .maybeSingle(),
   ]);
@@ -58,16 +54,10 @@ export async function GET(req: NextRequest) {
       )
       .filter((f): f is FlowProject => f !== null);
 
-    const meta = (metaRes.data?.data as { accounts?: string[]; activeFlowId?: string } | null) ?? {};
-    const tableAccounts =
-      !accountsRes.error && Array.isArray(accountsRes.data)
-        ? accountsRes.data
-            .map((r) => (typeof r.name === 'string' ? r.name : ''))
-            .filter(Boolean)
-        : [];
+    const meta = (metaRes.data?.value as { accounts?: string[]; activeFlowId?: string } | null) ?? {};
     const accounts = collectAccounts(
       flows,
-      [...tableAccounts, ...(Array.isArray(meta.accounts) ? meta.accounts : [])]
+      Array.isArray(meta.accounts) ? meta.accounts : []
     );
 
     return NextResponse.json(
@@ -140,7 +130,6 @@ export async function PUT(req: NextRequest) {
   const upsertRes = await supabase.from('flows').upsert(rows, { onConflict: 'id' });
 
   if (!upsertRes.error) {
-    // Soft-delete flows removed in the UI so accidental deletions remain recoverable
     const existing = await supabase
       .from('flows')
       .select('id')
@@ -156,19 +145,14 @@ export async function PUT(req: NextRequest) {
         .in('id', toSoftDelete);
     }
 
-    if (accounts.length > 0) {
-      await supabase
-        .from('flow_accounts')
-        .upsert(
-          accounts.map((name) => ({ name })),
-          { onConflict: 'name' }
-        );
-    }
-
-    await supabase.from('personal_settings').upsert({
-      key: 'flows_meta',
-      data: { accounts, activeFlowId },
-    });
+    await supabase.from('app_state').upsert(
+      {
+        key: 'flows_meta',
+        value: { accounts, activeFlowId },
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
 
     return NextResponse.json({ ok: true });
   }

@@ -19,7 +19,7 @@ function LoginScreen() {
   const nextPath = sanitizeNextPath(searchParams.get('next'));
 
   const [pinState, setPinState] = useState<'loading' | 'ready' | 'needs-setup'>('loading');
-  const [hint, setHint] = useState<string | null>(null);
+  const [pinLength, setPinLength] = useState<4 | 6>(4);
 
   useEffect(() => {
     let cancelled = false;
@@ -30,6 +30,7 @@ function LoginScreen() {
               configured: boolean;
               hasPin: boolean;
               unlocked: boolean;
+              pinLength?: 4 | 6;
             }>)
           : null
       )
@@ -38,11 +39,14 @@ function LoginScreen() {
           if (!cancelled) setPinState('ready');
           return;
         }
+        if (data.pinLength === 6 || data.pinLength === 4) {
+          setPinLength(data.pinLength);
+        }
         if (data.unlocked) {
           router.replace(nextPath);
           return;
         }
-        if (!data.configured || !data.hasPin) {
+        if (!data.hasPin) {
           setPinState('needs-setup');
           return;
         }
@@ -56,26 +60,22 @@ function LoginScreen() {
     };
   }, [nextPath, router]);
 
-  const handleVerify = useCallback(
-    async (code: string): Promise<boolean> => {
-      setHint(null);
-      const res = await fetch('/api/auth/pin', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'verify', pin: code }),
-      });
-      if (res.ok) return true;
-      const body = (await res.json().catch(() => ({}))) as {
-        needsSetup?: boolean;
-      };
-      if (body.needsSetup) {
-        setPinState('needs-setup');
-      }
-      return false;
-    },
-    []
-  );
+  const handleVerify = useCallback(async (code: string): Promise<boolean> => {
+    const res = await fetch('/api/auth/pin', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'verify', pin: code }),
+    });
+    if (res.ok) return true;
+    const body = (await res.json().catch(() => ({}))) as {
+      needsSetup?: boolean;
+    };
+    if (body.needsSetup) {
+      setPinState('needs-setup');
+    }
+    return false;
+  }, []);
 
   const handleVerified = useCallback(() => {
     router.replace(nextPath);
@@ -96,35 +96,29 @@ function LoginScreen() {
         {pinState === 'needs-setup' ? (
           <div className="mt-10 flex flex-col items-center gap-4 text-center">
             <p className="max-w-[260px] text-[14px] leading-relaxed text-[var(--text-2)]">
-              Finish database and PIN setup before unlocking nfa.
+              Add <code className="font-mono text-[13px] text-[var(--text-1)]">APP_PIN</code> in <code className="font-mono text-[13px] text-[var(--text-1)]">.env</code> or finish setup first.
             </p>
             <Link
               href="/onboarding"
               className="inline-flex h-10 items-center justify-center rounded-full bg-[#f5f5f7] px-6 text-[13.5px] font-medium text-[#0b0d12] transition-opacity hover:opacity-90"
             >
-              Start setup
+              Open setup
             </Link>
           </div>
         ) : (
           <div className="mt-10 flex flex-col items-center">
             <Otp
-              length={4}
+              key={`login-pin-${pinLength}`}
+              length={pinLength}
               size="lg"
               tone="dark"
               autoFocus
               successLabel="Unlocked"
-              ariaLabel="4-digit PIN"
+              ariaLabel={`${pinLength}-digit PIN`}
               inputTestId="login-pin-input"
               onVerify={handleVerify}
               onVerified={handleVerified}
-              onRejected={() => setHint(null)}
             />
-
-            {hint && (
-              <p className="mt-4 text-[12.5px] text-[var(--text-2)]" role="status">
-                {hint}
-              </p>
-            )}
 
             <Link
               href="/onboarding"

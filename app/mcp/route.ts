@@ -1,10 +1,7 @@
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { NextResponse, type NextRequest } from 'next/server';
-import {
-  buildMcpWwwAuthenticate,
-  getAuthenticatedOwner,
-  getOriginFromRequest,
-} from '@/lib/auth/owner';
+import { getOriginFromRequest } from '@/lib/auth/owner';
+import { hasFullServerSupabaseConfig } from '@/lib/env';
 import { SupabaseMcpRepository } from '@/lib/mcp/repository';
 import { createNfaMcpServer } from '@/lib/mcp/server';
 
@@ -15,9 +12,8 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id',
-  'Access-Control-Expose-Headers':
-    'WWW-Authenticate, MCP-Protocol-Version, Mcp-Session-Id',
+    'Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Authorization',
+  'Access-Control-Expose-Headers': 'MCP-Protocol-Version, Mcp-Session-Id',
 };
 
 function isSkillMethod(parsedBody: unknown): boolean {
@@ -31,27 +27,26 @@ function isSkillMethod(parsedBody: unknown): boolean {
   );
 }
 
+/**
+ * Direct-connect Streamable HTTP MCP endpoint for single-user self-hosted nfa.
+ * No OAuth handshake or PIN prompt — paste `https://<your-domain>/mcp` straight
+ * into Claude or Claude Code and connect immediately.
+ */
 async function handleMcpRequest(req: NextRequest): Promise<Response> {
   const origin = getOriginFromRequest(req);
 
-  const auth = await getAuthenticatedOwner(req, { allowPinSession: false });
-  if (!auth.ok) {
-    const headers: Record<string, string> = {
-      ...CORS_HEADERS,
-      'Cache-Control': 'no-store',
-    };
-    if (auth.status === 401 || auth.status === 503) {
-      headers['WWW-Authenticate'] = buildMcpWwwAuthenticate(origin);
-    }
+  if (!hasFullServerSupabaseConfig()) {
     return NextResponse.json(
       {
-        error: auth.reason,
-        message: auth.message,
+        jsonrpc: '2.0',
+        error: {
+          code: -32000,
+          message:
+            'Supabase is not configured yet. Add SUPABASE_PROJECT_URL, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY in .env.',
+        },
+        id: null,
       },
-      {
-        status: auth.status === 503 ? 401 : auth.status,
-        headers,
-      }
+      { status: 503, headers: { ...CORS_HEADERS, 'Cache-Control': 'no-store' } }
     );
   }
 
@@ -80,9 +75,22 @@ async function handleMcpRequest(req: NextRequest): Promise<Response> {
 
   await mcpServer.connect(transport);
 
+  let transportReq: Request = req;
+  if (req.method === 'POST') {
+    const accept = (req.headers.get('accept') ?? '').toLowerCase();
+    if (!accept.includes('application/json') || !accept.includes('text/event-stream')) {
+      const headers = new Headers(req.headers);
+      headers.set('accept', 'application/json, text/event-stream');
+      transportReq = new Request(req.url, {
+        method: req.method,
+        headers,
+      });
+    }
+  }
+
   try {
     const response = await transport.handleRequest(
-      req,
+      transportReq,
       parsedBody !== undefined ? { parsedBody } : undefined
     );
 

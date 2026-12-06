@@ -267,7 +267,7 @@ export function FlowView() {
             )
             .on(
               'postgres_changes',
-              { event: '*', schema: 'public', table: 'flow_accounts' },
+              { event: '*', schema: 'public', table: 'app_state' },
               () => schedulePull()
             )
             .subscribe();

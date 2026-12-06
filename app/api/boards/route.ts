@@ -3,10 +3,9 @@ import { isAuthenticatedRequest, verifySameOrigin } from '@/lib/auth/pin';
 import {
   createEmptyBoardSnapshot,
   isDocumentRecord,
-  toBoardRecordRow,
   unwrapSnapshot,
 } from '@/lib/canvas/records-adapter';
-import { DEFAULT_TLDRAW_SCHEMA } from '@/lib/canvas/tldraw-types';
+import { DEFAULT_TLDRAW_SCHEMA, type TLRecord } from '@/lib/canvas/tldraw-types';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { invalidateBoardCache, invalidateBootCache } from '@/lib/supabase/server-cache';
 
@@ -79,12 +78,19 @@ export async function POST(req: NextRequest) {
 
   const snapshot = unwrapSnapshot(body.snapshot) ?? createEmptyBoardSnapshot();
   const schema = snapshot.schema ?? DEFAULT_TLDRAW_SCHEMA;
+  const records: Record<string, TLRecord> = {};
+  for (const rec of Object.values(snapshot.store)) {
+    if (isDocumentRecord(rec)) {
+      records[rec.id] = rec;
+    }
+  }
 
   const { error } = await supabase.from('boards').insert({
     id,
     name,
     position,
     schema,
+    records,
   });
 
   if (error && isMissingRelation(error)) {
@@ -92,17 +98,6 @@ export async function POST(req: NextRequest) {
   }
   if (error) {
     return NextResponse.json({ error: 'failed to create board' }, { status: 500 });
-  }
-
-  // Insert initial tldraw document records into board_records
-  const rows = Object.values(snapshot.store)
-    .filter(isDocumentRecord)
-    .map((rec) => toBoardRecordRow(id, rec));
-
-  if (rows.length > 0) {
-    await supabase
-      .from('board_records')
-      .upsert(rows, { onConflict: 'board_id,record_id' });
   }
 
   invalidateBootCache();

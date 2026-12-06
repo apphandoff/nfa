@@ -1,16 +1,12 @@
 /**
- * Server-side in-memory cache for personal `nfa` data.
- *
- * Cuts Supabase egress on cold-browser boots and repeat API reads.
- * Every write endpoint (`/api/tasks`, `/api/boards`, `/api/boards/[id]/records`,
- * `/api/settings`) immediately invalidates the affected cache entry.
+ * Server-side in-memory cache for personal `nfa` data (4 tables: flows, tasks, boards, app_state).
  */
 
 import {
   createEmptyBoardSnapshot,
   isDocumentRecord,
-  toBoardRecordRow,
 } from '@/lib/canvas/records-adapter';
+import type { TLRecord } from '@/lib/canvas/tldraw-types';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import {
   clampTasksWidth,
@@ -87,9 +83,6 @@ export function setCachedBoardSnapshot(
   });
 }
 
-/**
- * Fetch tasks, canvases metadata, and settings from Supabase (cached in server memory).
- */
 export async function fetchBootDataFromSupabase(options?: {
   bypassCache?: boolean;
 }): Promise<ServerBootPayload> {
@@ -126,9 +119,9 @@ export async function fetchBootDataFromSupabase(options?: {
         .select('id, name, position, created_at, updated_at')
         .order('position', { ascending: true }),
       supabase
-        .from('personal_settings')
-        .select('data')
-        .eq('key', 'owner')
+        .from('app_state')
+        .select('value')
+        .eq('key', 'settings')
         .maybeSingle(),
     ]);
 
@@ -162,32 +155,31 @@ export async function fetchBootDataFromSupabase(options?: {
 
       if (canvases.length === 0) {
         const emptySnap = createEmptyBoardSnapshot();
+        const records: Record<string, TLRecord> = {};
+        for (const rec of Object.values(emptySnap.store)) {
+          if (isDocumentRecord(rec)) {
+            records[rec.id] = rec;
+          }
+        }
         const { data: createdBoard } = await supabase
           .from('boards')
           .insert({
             name: 'this week',
             position: 1000,
             schema: emptySnap.schema,
+            records,
           })
           .select('id, name, position, created_at, updated_at')
           .single();
 
         if (createdBoard) {
           canvases = [createdBoard as CanvasMeta];
-          const rows = Object.values(emptySnap.store)
-            .filter(isDocumentRecord)
-            .map((rec) => toBoardRecordRow(createdBoard.id as string, rec));
-          if (rows.length > 0) {
-            await supabase
-              .from('board_records')
-              .upsert(rows, { onConflict: 'board_id,record_id' });
-          }
         }
       }
     }
 
-    if (settingsRes.data?.data && typeof settingsRes.data.data === 'object') {
-      const remoteData = settingsRes.data.data as Partial<UserSettingsData>;
+    if (settingsRes.data?.value && typeof settingsRes.data.value === 'object') {
+      const remoteData = settingsRes.data.value as Partial<UserSettingsData>;
       settings = {
         ...settings,
         ...remoteData,
@@ -198,10 +190,14 @@ export async function fetchBootDataFromSupabase(options?: {
         ...settings,
         lastCanvasId: canvases[0]?.id ?? null,
       };
-      await supabase.from('personal_settings').upsert({
-        key: 'owner',
-        data: settings,
-      });
+      await supabase.from('app_state').upsert(
+        {
+          key: 'settings',
+          value: settings,
+          updated_at: nowIso,
+        },
+        { onConflict: 'key' }
+      );
     }
   }
 

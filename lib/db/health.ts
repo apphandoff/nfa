@@ -1,19 +1,32 @@
-import { CURRENT_SCHEMA_VERSION, REQUIRED_TABLES } from '@/lib/db/setup-sql';
-import { getMissingServerEnv, hasAppPin } from '@/lib/env';
+import {
+  CURRENT_SCHEMA_VERSION,
+  REQUIRED_TABLES,
+  type RequiredTableName,
+} from '@/lib/db/setup-sql';
+import {
+  getAppPin,
+  getMissingServerEnv,
+  getSupabaseUrl,
+  hasFullServerSupabaseConfig,
+} from '@/lib/env';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 
 export interface DatabaseHealth {
   configured: boolean;
+  supabaseConfigured: boolean;
   ready: boolean;
   needsSetup: boolean;
   needsUpgrade: boolean;
   onboardingCompleted: boolean;
   hasPin: boolean;
+  pinLength: 4 | 6;
   schemaVersion: number;
   requiredVersion: number;
   missingEnv: string[];
-  missingTables: string[];
+  missingTables: RequiredTableName[];
+  tableStatus: Record<RequiredTableName, boolean>;
   hasDefaultTaste: boolean;
+  supabaseSqlEditorUrl: string;
   error?: string;
 }
 
@@ -24,31 +37,54 @@ function isMissingTableError(err: { code?: string; message?: string } | null): b
   return msg.includes('does not exist') || msg.includes('could not find the table');
 }
 
+function buildSupabaseSqlEditorUrl(projectUrl: string): string {
+  const match = projectUrl.match(/^https?:\/\/([a-z0-9-]+)\.supabase\.co/i);
+  if (match && match[1]) {
+    return `https://supabase.com/dashboard/project/${match[1]}/sql/new`;
+  }
+  return 'https://supabase.com/dashboard';
+}
+
 /**
- * Inspects the configured Supabase database to determine whether first-run setup
- * or a schema upgrade is needed. Server-only.
+ * Inspects the configured Supabase database (4 tables: flows, tasks, boards, app_state)
+ * to determine setup / upgrade readiness. Server-only.
  */
 export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
   const missingEnv = getMissingServerEnv();
+  const supabaseConfigured = hasFullServerSupabaseConfig();
   const admin = getSupabaseAdmin();
+  const envPin = getAppPin();
+  const pinLength: 4 | 6 = envPin.length === 6 ? 6 : 4;
+  const supabaseSqlEditorUrl = buildSupabaseSqlEditorUrl(getSupabaseUrl());
 
-  if (missingEnv.length > 0 || !admin) {
+  const initialTableStatus: Record<RequiredTableName, boolean> = {
+    flows: false,
+    tasks: false,
+    boards: false,
+    app_state: false,
+  };
+
+  if (!supabaseConfigured || !admin) {
     return {
       configured: false,
+      supabaseConfigured: false,
       ready: false,
       needsSetup: true,
       needsUpgrade: false,
       onboardingCompleted: false,
-      hasPin: hasAppPin(),
+      hasPin: envPin.length > 0,
+      pinLength,
       schemaVersion: 0,
       requiredVersion: CURRENT_SCHEMA_VERSION,
       missingEnv,
       missingTables: [...REQUIRED_TABLES],
+      tableStatus: initialTableStatus,
       hasDefaultTaste: false,
+      supabaseSqlEditorUrl,
     };
   }
 
-  const missingTables: string[] = [];
+  const tableStatus: Record<RequiredTableName, boolean> = { ...initialTableStatus };
 
   await Promise.all(
     REQUIRED_TABLES.map(async (table) => {
@@ -56,46 +92,44 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
         const { error } = await admin
           .from(table)
           .select('*', { count: 'exact', head: true });
-        if (error && isMissingTableError(error)) {
-          missingTables.push(table);
-        }
+        tableStatus[table] = !(error && isMissingTableError(error));
       } catch {
-        missingTables.push(table);
+        tableStatus[table] = false;
       }
     })
   );
 
-  const orderedMissing = REQUIRED_TABLES.filter((t) => missingTables.includes(t));
+  const missingTables = REQUIRED_TABLES.filter((t) => !tableStatus[t]);
 
   let schemaVersion = 0;
   let onboardingCompleted = false;
-  let hasPin = hasAppPin();
+  let hasPin = envPin.length > 0;
   let hasDefaultTaste = false;
   let errorMessage: string | undefined;
 
-  if (!orderedMissing.includes('app_meta')) {
+  if (tableStatus.app_state) {
     const { data, error } = await admin
-      .from('app_meta')
+      .from('app_state')
       .select('key, value')
-      .in('key', ['schema_version', 'onboarding_completed', 'app_pin_hash']);
+      .in('key', ['schema', 'flow_taste', 'pin']);
 
     if (error) {
       errorMessage = error.message;
     } else if (Array.isArray(data)) {
       for (const row of data) {
-        if (row.key === 'schema_version') {
-          const v = (row.value as { version?: unknown } | null)?.version;
-          if (typeof v === 'number' && Number.isFinite(v)) {
-            schemaVersion = v;
+        const val = (row.value as Record<string, unknown> | null) ?? {};
+        if (row.key === 'schema') {
+          if (typeof val.version === 'number' && Number.isFinite(val.version)) {
+            schemaVersion = val.version;
           }
+          onboardingCompleted = val.onboardingCompleted === true;
         }
-        if (row.key === 'onboarding_completed') {
-          const c = (row.value as { completed?: unknown } | null)?.completed;
-          onboardingCompleted = c === true;
+        if (row.key === 'flow_taste') {
+          hasDefaultTaste =
+            typeof val.content === 'string' && val.content.trim().length > 0;
         }
-        if (row.key === 'app_pin_hash') {
-          const hash = (row.value as { hash?: unknown } | null)?.hash;
-          if (typeof hash === 'string' && hash.length > 0) {
+        if (row.key === 'pin') {
+          if (typeof val.hash === 'string' && val.hash.length > 0) {
             hasPin = true;
           }
         }
@@ -103,56 +137,47 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
     }
   }
 
-  if (!orderedMissing.includes('flow_taste')) {
-    const { data } = await admin
-      .from('flow_taste')
-      .select('id')
-      .eq('id', 'default')
-      .maybeSingle();
-    hasDefaultTaste = Boolean(data?.id);
-  }
-
-  const needsSetup = orderedMissing.length > 0 || !hasDefaultTaste;
-  const needsUpgrade =
-    !needsSetup && schemaVersion < CURRENT_SCHEMA_VERSION;
+  const needsSetup = missingTables.length > 0 || !hasDefaultTaste;
+  const needsUpgrade = !needsSetup && schemaVersion < CURRENT_SCHEMA_VERSION;
   const ready = !needsSetup && !needsUpgrade;
 
   return {
-    configured: true,
+    configured: missingEnv.length === 0,
+    supabaseConfigured,
     ready,
     needsSetup,
     needsUpgrade,
     onboardingCompleted,
     hasPin,
+    pinLength,
     schemaVersion,
     requiredVersion: CURRENT_SCHEMA_VERSION,
-    missingEnv: [],
-    missingTables: orderedMissing,
+    missingEnv,
+    missingTables,
+    tableStatus,
     hasDefaultTaste,
+    supabaseSqlEditorUrl,
     ...(errorMessage ? { error: errorMessage } : {}),
   };
 }
 
 /**
- * Records onboarding completion inside app_meta.
+ * Marks onboarding completed inside app_state ('schema').
  */
-export async function markOnboardingCompleted(ownerEmail?: string): Promise<void> {
+export async function markOnboardingCompleted(): Promise<void> {
   const admin = getSupabaseAdmin();
   if (!admin) return;
   const now = new Date().toISOString();
-  const rows: Array<{ key: string; value: Record<string, unknown>; updated_at: string }> = [
+  await admin.from('app_state').upsert(
     {
-      key: 'onboarding_completed',
-      value: { completed: true, at: now },
+      key: 'schema',
+      value: {
+        version: CURRENT_SCHEMA_VERSION,
+        onboardingCompleted: true,
+        completedAt: now,
+      },
       updated_at: now,
     },
-  ];
-  if (ownerEmail && ownerEmail.trim()) {
-    rows.push({
-      key: 'owner_email',
-      value: { email: ownerEmail.trim().toLowerCase() },
-      updated_at: now,
-    });
-  }
-  await admin.from('app_meta').upsert(rows, { onConflict: 'key' });
+    { onConflict: 'key' }
+  );
 }
