@@ -1,14 +1,9 @@
 'use client';
 
 /**
- * SINGLE SWAP FILE FOR THE INFINITE CANVAS ENGINE.
- *
- * Right now this mounts our custom tldraw-compatible CanvasRenderer + CanvasStylePanel +
- * CanvasToolbar backed by `lib/canvas/records-adapter.ts` (exact tldraw record shape).
- *
- * When a tldraw license key is added later, only this file needs to be swapped to mount
- * `<Tldraw>` using `loadSnapshot()` / `getSnapshot()` against the exact same Supabase
- * `boards` + `board_records` + `board-assets` data — zero DB schema or API changes needed.
+ * Agenda infinite canvas adapter.
+ * Mounts the custom CanvasRenderer + CanvasStylePanel + CanvasToolbar backed by
+ * `lib/canvas/records-adapter.ts` and Supabase `boards` + `board_records` + `board-assets`.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';

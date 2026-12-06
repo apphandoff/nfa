@@ -51,6 +51,86 @@ export function ToolLogo({
     );
   }
 
+  if (tool === 'hand') {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 28 28"
+        fill="none"
+        aria-hidden="true"
+        className={`shrink-0 transition-opacity duration-200 ${opacityClass}`}
+      >
+        <path
+          d="M11.4 13.5V6.6C11.4 5.7 12.1 5 13 5C13.9 5 14.6 5.7 14.6 6.6V12.5M14.6 12.5V5.8C14.6 4.9 15.3 4.2 16.2 4.2C17.1 4.2 17.8 4.9 17.8 5.8V12.8M17.8 12.8V7.8C17.8 6.9 18.5 6.2 19.4 6.2C20.3 6.2 21 6.9 21 7.8V16.6C21 20.5 18 23.4 14.2 23.4C11.1 23.4 8.8 21.7 7.6 18.8L5.7 14.2C5.3 13.3 5.7 12.2 6.6 11.8C7.5 11.4 8.5 11.8 9 12.7L10.4 15.1V8.6C10.4 7.7 11.1 7 12 7"
+          stroke="#4B5563"
+          strokeWidth="1.7"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+
+  if (tool === 'claude-chat') {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 28 28"
+        fill="none"
+        aria-hidden="true"
+        className={`shrink-0 transition-opacity duration-200 ${opacityClass}`}
+      >
+        <rect x="2.5" y="2.5" width="23" height="23" rx="6.5" fill="#D97757" />
+        <path
+          d="M8.8 10.6C8.8 9.2 9.9 8.2 11.4 8.2H16.6C18.1 8.2 19.2 9.2 19.2 10.6V14.8C19.2 16.2 18.1 17.2 16.6 17.2H13.4L9.8 19.8V17.2C9.2 16.9 8.8 16 8.8 14.8V10.6Z"
+          fill="#FFFFFF"
+        />
+        <circle cx="12.2" cy="12.7" r="1" fill="#D97757" />
+        <circle cx="15.8" cy="12.7" r="1" fill="#D97757" />
+      </svg>
+    );
+  }
+
+  if (tool === 'output') {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 28 28"
+        fill="none"
+        aria-hidden="true"
+        className={`shrink-0 transition-opacity duration-200 ${opacityClass}`}
+      >
+        <rect
+          x="3.5"
+          y="4.5"
+          width="21"
+          height="19"
+          rx="5"
+          fill="#F1F5F9"
+          stroke="#475569"
+          strokeWidth="1.65"
+        />
+        <path
+          d="M8.5 14.2H11.5L12.7 16.2H15.3L16.5 14.2H19.5"
+          stroke="#475569"
+          strokeWidth="1.65"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M14 8.2V12.8M11.9 10.7L14 12.8L16.1 10.7"
+          stroke="#475569"
+          strokeWidth="1.65"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+
   // brain (kept clean and optically matched to the 34px asset icons)
   return (
     <svg

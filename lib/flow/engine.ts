@@ -5,6 +5,7 @@ import {
   CARD_VERTICAL_PITCH,
   CARD_WIDTH,
   DEFAULT_ACCOUNTS,
+  getCardOutputs,
   isFlowCardStage,
   isFlowSubStepStatus,
   isFlowToolId,
@@ -13,6 +14,7 @@ import {
   sanitizeAccountName,
   type FlowArtifact,
   type FlowCard,
+  type FlowCardStage,
   type FlowCardStatus,
   type FlowCardVisualKind,
   type FlowEdge,
@@ -20,6 +22,7 @@ import {
   type FlowSubStep,
   type FlowSubStepStatus,
   type FlowToolId,
+  type FlowUnifiedStatus,
   type OutputFormatId,
   type TaskTypeId,
 } from '@/lib/flow/types';
@@ -153,6 +156,246 @@ export function applyCardStatus(
   });
 }
 
+/**
+ * Returns incomplete upstream ancestors blocking `cardId` from being completed.
+ * Parallel branches never appear here because only transitive ancestors block a card.
+ */
+export function getBlockingAncestors(
+  cardId: string,
+  cards: readonly FlowCard[],
+  edges: readonly FlowEdge[]
+): FlowCard[] {
+  const byId = new Map(cards.map((c) => [c.id, c]));
+  const ancestors = getAncestorIds(cardId, edges);
+  const blockers: FlowCard[] = [];
+  for (const ancId of ancestors) {
+    const anc = byId.get(ancId);
+    if (anc && anc.status !== 'completed') {
+      blockers.push(anc);
+    }
+  }
+  return blockers;
+}
+
+/**
+ * Maps internal card fields (`status` + `stage`) to the canonical 4-state status
+ * shared across UI, API, and MCP (`draft`, `in_progress`, `in_review`, `completed`).
+ */
+export function getUnifiedCardStatus(
+  card: Pick<FlowCard, 'status' | 'stage'>,
+  canComplete = false
+): FlowUnifiedStatus {
+  if (card.status === 'completed') return 'completed';
+  if (card.stage === 'in-review') return 'in_review';
+  if (card.stage === 'in-progress') return 'in_progress';
+  if (card.stage === 'draft') return 'draft';
+  return canComplete ? 'in_progress' : 'draft';
+}
+
+export function normalizeUnifiedStatusInput(raw: string): FlowUnifiedStatus | null {
+  const normalized = raw.trim().toLowerCase().replace(/-/g, '_');
+  if (normalized === 'completed' || normalized === 'done') return 'completed';
+  if (normalized === 'in_review') return 'in_review';
+  if (normalized === 'in_progress' || normalized === 'running') return 'in_progress';
+  if (normalized === 'draft' || normalized === 'incomplete' || normalized === 'pending') {
+    return 'draft';
+  }
+  return null;
+}
+
+export interface UnifiedStatusChange {
+  card_id: string;
+  status: FlowUnifiedStatus;
+}
+
+export type ApplyUnifiedStatusResult =
+  | { ok: true; cards: FlowCard[] }
+  | { ok: false; error: string; cardId: string; blockingCardIds?: string[] };
+
+/**
+ * Shared atomic status transition engine used by BOTH the canvas UI and MCP server.
+ * - Enforces that a card can be completed only when every upstream ancestor is completed.
+ * - Parallel branches never block each other.
+ * - When setting multiple cards in one call, evaluates completions in topological order
+ *   so completing a parent and child together in one atomic request succeeds cleanly.
+ * - Moving a completed card back to draft / in_progress / in_review resets any completed
+ *   downstream descendants to incomplete so the invariant never breaks.
+ */
+export function applyUnifiedCardStatuses(
+  cards: readonly FlowCard[],
+  edges: readonly FlowEdge[],
+  changes: readonly UnifiedStatusChange[]
+): ApplyUnifiedStatusResult {
+  let working: FlowCard[] = cards.map((c) => ({ ...c }));
+  const cardIds = new Set(working.map((c) => c.id));
+
+  for (const ch of changes) {
+    if (!cardIds.has(ch.card_id)) {
+      return {
+        ok: false,
+        cardId: ch.card_id,
+        error: `Card "${ch.card_id}" does not exist in this flow. Call get_flow first to see valid card IDs.`,
+      };
+    }
+  }
+
+  // Apply non-completed transitions first, then completed transitions in topological order
+  const nonComplete = changes.filter((c) => c.status !== 'completed');
+  const toComplete = changes.filter((c) => c.status === 'completed');
+
+  for (const ch of nonComplete) {
+    const target = working.find((c) => c.id === ch.card_id)!;
+    const stage: FlowCardStage =
+      ch.status === 'in_review'
+        ? 'in-review'
+        : ch.status === 'in_progress'
+          ? 'in-progress'
+          : 'draft';
+
+    if (target.status === 'completed') {
+      const cascaded = applyCardStatus(working, edges, ch.card_id, 'incomplete');
+      if (!cascaded) {
+        return {
+          ok: false,
+          cardId: ch.card_id,
+          error: `Could not reset card "${ch.card_id}".`,
+        };
+      }
+      working = cascaded;
+    }
+
+    working = working.map((c) =>
+      c.id === ch.card_id ? { ...c, status: 'incomplete', stage } : c
+    );
+  }
+
+  if (toComplete.length > 0) {
+    // Topological ordering of requested completions
+    const order = orderFlowChain(working, edges);
+    const rankMap = new Map(order.map((item, idx) => [item.card.id, idx]));
+    const sortedCompletions = [...toComplete].sort(
+      (a, b) => (rankMap.get(a.card_id) ?? 0) - (rankMap.get(b.card_id) ?? 0)
+    );
+
+    for (const ch of sortedCompletions) {
+      const blockers = getBlockingAncestors(ch.card_id, working, edges);
+      if (blockers.length > 0) {
+        const blockerDesc = blockers
+          .map((b) => `"${b.task || b.id}" (${b.id})`)
+          .join(', ');
+        return {
+          ok: false,
+          cardId: ch.card_id,
+          blockingCardIds: blockers.map((b) => b.id),
+          error: `Cannot complete card "${ch.card_id}" while upstream card(s) are incomplete: ${blockerDesc}. Complete upstream cards first or use in_review.`,
+        };
+      }
+      const next = applyCardStatus(working, edges, ch.card_id, 'completed');
+      if (!next) {
+        return {
+          ok: false,
+          cardId: ch.card_id,
+          error: `Cannot complete card "${ch.card_id}" because upstream prerequisites are incomplete.`,
+        };
+      }
+      working = next;
+    }
+  }
+
+  return { ok: true, cards: working };
+}
+
+export interface FlowDryRunWarning {
+  code: 'merge_input_not_output' | 'missing_output' | 'parallel_siblings_same_tool';
+  cardIds: string[];
+  message: string;
+}
+
+/**
+ * Analyzes a proposed flow graph for structural warnings during `create_flow(..., dry_run: true)`:
+ * 1. Merge inputs whose upstream card is not an `output` card
+ * 2. Work cards (non-output) that declare no output
+ * 3. Parallel sibling cards sharing the same parent, tool, and account (suggests one card with steps)
+ */
+export function analyzeFlowDryRun(
+  cards: readonly FlowCard[],
+  edges: readonly FlowEdge[]
+): FlowDryRunWarning[] {
+  const warnings: FlowDryRunWarning[] = [];
+  const byId = new Map(cards.map((c) => [c.id, c]));
+  const incoming = new Map<string, string[]>();
+  const outgoing = new Map<string, string[]>();
+
+  for (const c of cards) {
+    incoming.set(c.id, []);
+    outgoing.set(c.id, []);
+  }
+  for (const e of edges) {
+    if (!byId.has(e.source) || !byId.has(e.target)) continue;
+    incoming.get(e.target)!.push(e.source);
+    outgoing.get(e.source)!.push(e.target);
+  }
+
+  // 1. Merge inputs that are not output cards
+  for (const card of cards) {
+    const parents = incoming.get(card.id) ?? [];
+    if (parents.length >= 2) {
+      const nonOutputParents = parents
+        .map((pid) => byId.get(pid)!)
+        .filter((p) => p && p.tool !== 'output');
+      for (const p of nonOutputParents) {
+        warnings.push({
+          code: 'merge_input_not_output',
+          cardIds: [p.id, card.id],
+          message: `Branch card "${p.task || p.id}" feeds merge "${card.task || card.id}" directly without an output card. End each branch in an output card before merging.`,
+        });
+      }
+    }
+  }
+
+  // 2. Work cards with no output
+  for (const card of cards) {
+    if (card.tool === 'output') continue;
+    const outs = getCardOutputs(card);
+    if (outs.length === 0) {
+      warnings.push({
+        code: 'missing_output',
+        cardIds: [card.id],
+        message: `Work card "${card.task || card.id}" has no output. Name what this card produces.`,
+      });
+    }
+  }
+
+  // 3. Parallel sibling cards that should probably be one card with sub-steps
+  for (const [parentId, children] of outgoing.entries()) {
+    if (children.length < 2) continue;
+    const groups = new Map<string, FlowCard[]>();
+    for (const cid of children) {
+      const child = byId.get(cid);
+      if (!child || child.tool === 'output') continue;
+      // Only flag siblings that have no distinct sub-branching of their own
+      const childOut = outgoing.get(cid) ?? [];
+      if (childOut.length > 1) continue;
+      const key = `${child.tool}::${child.account ?? ''}`;
+      const list = groups.get(key) ?? [];
+      list.push(child);
+      groups.set(key, list);
+    }
+
+    for (const [, group] of groups.entries()) {
+      if (group.length >= 2) {
+        warnings.push({
+          code: 'parallel_siblings_same_tool',
+          cardIds: group.map((c) => c.id),
+          message: `Parallel cards after "${byId.get(parentId)?.task || parentId}" (${group.map((c) => `"${c.task || c.id}"`).join(', ')}) use the same tool (${group[0].tool})${group[0].account ? ` and account (${group[0].account})` : ''}. Consider combining them into one card with sub-steps.`,
+        });
+      }
+    }
+  }
+
+  return warnings;
+}
+
 export interface CardVisualStatus {
   kind: FlowCardVisualKind;
   progress: number;
@@ -282,6 +525,7 @@ export function orderFlowChain(
     .filter((c) => (inDegree.get(c.id) ?? 0) === 0)
     .sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y - b.y));
 
+  const remainingIn = new Map(inDegree);
   const visited = new Set<string>();
   const ordered: OrderedFlowItem[] = [];
 
@@ -293,9 +537,25 @@ export function orderFlowChain(
     ordered.push({ card, depth, index: ordered.length });
 
     const children = (outgoing.get(id) ?? []).filter((cid) => !visited.has(cid));
+    const readyChildren: Array<{ childId: string; childDepth: number }> = [];
     children.forEach((childId, i) => {
-      visit(childId, i === 0 ? depth : Math.min(depth + 1, 3));
+      const nextRemaining = (remainingIn.get(childId) ?? 1) - 1;
+      remainingIn.set(childId, nextRemaining);
+      if (nextRemaining <= 0) {
+        // Merge nodes pull back toward the parent branch depth rather than indenting deeper
+        const isMerge = (inDegree.get(childId) ?? 0) > 1;
+        const childDepth = isMerge
+          ? Math.max(0, depth - 1)
+          : i === 0
+            ? depth
+            : Math.min(depth + 1, 3);
+        readyChildren.push({ childId, childDepth });
+      }
     });
+
+    for (const { childId, childDepth } of readyChildren) {
+      visit(childId, childDepth);
+    }
   };
 
   for (const root of roots) {
@@ -439,90 +699,234 @@ export function hasCardOverlap(cards: readonly FlowCard[]): boolean {
 }
 
 /**
- * Computes a clean, guaranteed non-overlapping left-to-right DAG layout.
- * Straight chains sit on one calm horizontal axis; branches step cleanly downward.
+ * Computes a clean, guaranteed non-overlapping left-to-right DAG layout with
+ * full support for parallel branches, nested branches, and merges.
+ *
+ * - Cards placed by hand (`manualPosition: true`) stay at their exact `(x, y)` when
+ *   `preserveManual` is true (default).
+ * - Automatic cards are assigned left-to-right topological columns and vertical
+ *   branch lanes proportional to nested subtree width so nested branches never overlap.
  */
 export function layoutFlowCards(
   cards: readonly FlowCard[],
   edges: readonly FlowEdge[],
-  origin = { x: 80, y: 180 }
+  originOrOptions:
+    | { x: number; y: number }
+    | { preserveManual?: boolean; origin?: { x: number; y: number } } = {
+    x: 80,
+    y: 180,
+  },
+  options?: { preserveManual?: boolean }
 ): FlowCard[] {
   if (cards.length === 0) return [];
+  const origin =
+    'x' in originOrOptions
+      ? originOrOptions
+      : (originOrOptions.origin ?? { x: 80, y: 180 });
+  const preserveManual =
+    options?.preserveManual ??
+    ('x' in originOrOptions ? undefined : originOrOptions.preserveManual) ??
+    true;
 
   const byId = new Map(cards.map((c) => [c.id, c]));
   const incoming = new Map<string, string[]>();
   const outgoing = new Map<string, string[]>();
+  const inDegree = new Map<string, number>();
+
   for (const c of cards) {
     incoming.set(c.id, []);
     outgoing.set(c.id, []);
+    inDegree.set(c.id, 0);
   }
   for (const e of edges) {
     if (!byId.has(e.source) || !byId.has(e.target)) continue;
     outgoing.get(e.source)!.push(e.target);
     incoming.get(e.target)!.push(e.source);
+    inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
   }
 
-  // Compute longest-path column rank for each card
+  // Kahn's topological sort + longest-path column rank so every edge flows left -> right
+  const topo: string[] = [];
+  const queue: string[] = cards
+    .filter((c) => (inDegree.get(c.id) ?? 0) === 0)
+    .map((c) => c.id);
+  const remIn = new Map(inDegree);
+
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    topo.push(id);
+    for (const childId of outgoing.get(id) ?? []) {
+      const nextDeg = (remIn.get(childId) ?? 1) - 1;
+      remIn.set(childId, nextDeg);
+      if (nextDeg === 0) queue.push(childId);
+    }
+  }
+  for (const c of cards) {
+    if (!topo.includes(c.id)) topo.push(c.id);
+  }
+
   const rank = new Map<string, number>();
-  const ordered = orderFlowChain(cards, edges);
-  for (const { card } of ordered) {
-    const parents = incoming.get(card.id) ?? [];
+  for (const id of topo) {
+    const parents = incoming.get(id) ?? [];
     if (parents.length === 0) {
-      rank.set(card.id, 0);
+      rank.set(id, 0);
     } else {
-      const maxParentRank = Math.max(
-        ...parents.map((pid) => rank.get(pid) ?? 0)
-      );
-      rank.set(card.id, maxParentRank + 1);
+      const maxParentRank = Math.max(...parents.map((pid) => rank.get(pid) ?? 0));
+      rank.set(id, maxParentRank + 1);
     }
   }
 
-  // Place cards column by column without vertical collision
-  const byCol = new Map<number, FlowCard[]>();
-  for (const { card } of ordered) {
-    const col = rank.get(card.id) ?? 0;
+  // Compute vertical branch span bottom-up so nested forks reserve exact lanes before merges
+  const spanMemo = new Map<string, number>();
+  const computeBranchSpan = (id: string, visiting = new Set<string>()): number => {
+    const cached = spanMemo.get(id);
+    if (cached !== undefined) return cached;
+    if (visiting.has(id)) return 1;
+    visiting.add(id);
+
+    const children = outgoing.get(id) ?? [];
+    const nonMergeChildren = children.filter(
+      (cid) => (incoming.get(cid)?.length ?? 0) <= 1
+    );
+    if (nonMergeChildren.length === 0) {
+      spanMemo.set(id, 1);
+      return 1;
+    }
+    const total = nonMergeChildren.reduce(
+      (acc, cid) => acc + computeBranchSpan(cid, new Set(visiting)),
+      0
+    );
+    const span = Math.max(1, total);
+    spanMemo.set(id, span);
+    return span;
+  };
+
+  for (const id of topo) {
+    computeBranchSpan(id);
+  }
+
+  const lane = new Map<string, number>();
+  const byCol = new Map<number, string[]>();
+  for (const id of topo) {
+    const col = rank.get(id) ?? 0;
     const list = byCol.get(col) ?? [];
-    list.push(card);
+    list.push(id);
     byCol.set(col, list);
   }
 
-  const placed = new Map<string, { x: number; y: number }>();
+  let nextRootStart = 0;
+  const roots = topo.filter((id) => (incoming.get(id)?.length ?? 0) === 0);
+  for (const rootId of roots) {
+    const span = spanMemo.get(rootId) ?? 1;
+    lane.set(rootId, nextRootStart + (span - 1) / 2);
+    nextRootStart += span;
+  }
+
   const cols = Array.from(byCol.keys()).sort((a, b) => a - b);
-
   for (const col of cols) {
-    const colCards = byCol.get(col)!;
-    const x = Math.round(origin.x + col * CARD_HORIZONTAL_PITCH);
-    const usedYs: number[] = [];
+    const colIds = byCol.get(col) ?? [];
 
-    for (let i = 0; i < colCards.length; i++) {
-      const card = colCards[i];
-      const parents = incoming.get(card.id) ?? [];
-      let desiredY = origin.y + i * CARD_VERTICAL_PITCH;
+    for (const id of colIds) {
+      if (lane.has(id)) continue;
+      const parents = incoming.get(id) ?? [];
+      if (parents.length >= 2) {
+        const avg =
+          parents.reduce((sum, pid) => sum + (lane.get(pid) ?? 0), 0) /
+          parents.length;
+        lane.set(id, avg);
+      } else if (parents.length === 1) {
+        lane.set(id, lane.get(parents[0]) ?? 0);
+      } else {
+        lane.set(id, nextRootStart);
+        nextRootStart += 1;
+      }
+    }
 
-      if (parents.length > 0) {
-        const parentYs = parents
-          .map((pid) => placed.get(pid)?.y)
-          .filter((y): y is number => typeof y === 'number');
-        if (parentYs.length > 0) {
-          desiredY = Math.round(
-            parentYs.reduce((sum, y) => sum + y, 0) / parentYs.length
-          );
+    for (const id of colIds) {
+      const parentLane = lane.get(id) ?? 0;
+      const nonMergeChildren = (outgoing.get(id) ?? []).filter(
+        (cid) => (incoming.get(cid)?.length ?? 0) <= 1
+      );
+      if (nonMergeChildren.length === 0) continue;
+
+      if (nonMergeChildren.length === 1) {
+        if (!lane.has(nonMergeChildren[0])) {
+          lane.set(nonMergeChildren[0], parentLane);
+        }
+      } else {
+        const totalSpan = nonMergeChildren.reduce(
+          (acc, cid) => acc + (spanMemo.get(cid) ?? 1),
+          0
+        );
+        let cursor = parentLane - (totalSpan - 1) / 2;
+        for (const cid of nonMergeChildren) {
+          const childSpan = spanMemo.get(cid) ?? 1;
+          lane.set(cid, cursor + (childSpan - 1) / 2);
+          cursor += childSpan;
         }
       }
+    }
+  }
 
-      // Ensure no overlap with any other card already placed in this column
-      while (usedYs.some((uy) => Math.abs(uy - desiredY) < CARD_VERTICAL_PITCH - 24)) {
-        desiredY += CARD_VERTICAL_PITCH;
+  let minLane = Infinity;
+  for (const val of lane.values()) {
+    if (val < minLane) minLane = val;
+  }
+  if (!Number.isFinite(minLane)) minLane = 0;
+
+  const placed = new Map<string, { x: number; y: number }>();
+  const manualBoxes: Array<{ id: string; x: number; y: number; h: number }> = [];
+  if (preserveManual) {
+    for (const c of cards) {
+      if (c.manualPosition) {
+        const h = c.actionable_step ? CARD_MIN_HEIGHT + 58 : CARD_MIN_HEIGHT;
+        placed.set(c.id, { x: c.x, y: c.y });
+        manualBoxes.push({ id: c.id, x: c.x, y: c.y, h });
+      }
+    }
+  }
+
+  const collidesWithManual = (x: number, y: number, h: number): boolean => {
+    const padX = 24;
+    const padY = 24;
+    for (const m of manualBoxes) {
+      const ox = x < m.x + CARD_WIDTH + padX && x + CARD_WIDTH + padX > m.x;
+      const oy = y < m.y + m.h + padY && y + h + padY > m.y;
+      if (ox && oy) return true;
+    }
+    return false;
+  };
+
+  for (const col of cols) {
+    const colIds = (byCol.get(col) ?? []).filter((id) => !placed.has(id));
+    colIds.sort((a, b) => (lane.get(a) ?? 0) - (lane.get(b) ?? 0));
+
+    let lastBottom = -Infinity;
+    for (const id of colIds) {
+      const card = byId.get(id)!;
+      const cardH = card.actionable_step ? CARD_MIN_HEIGHT + 58 : CARD_MIN_HEIGHT;
+      const x = Math.round(origin.x + col * CARD_HORIZONTAL_PITCH);
+      let y = Math.round(origin.y + ((lane.get(id) ?? 0) - minLane) * CARD_VERTICAL_PITCH);
+
+      if (y < lastBottom + 44) {
+        y = Math.round(lastBottom + 44);
       }
 
-      usedYs.push(desiredY);
-      placed.set(card.id, { x, y: desiredY });
+      let guard = 0;
+      while (collidesWithManual(x, y, cardH) && guard < 24) {
+        y += CARD_VERTICAL_PITCH;
+        guard += 1;
+      }
+
+      placed.set(id, { x, y });
+      lastBottom = y + cardH;
     }
   }
 
   return cards.map((card) => {
     const pos = placed.get(card.id);
-    return pos ? { ...card, x: pos.x, y: pos.y } : card;
+    if (!pos) return card;
+    return { ...card, x: pos.x, y: pos.y };
   });
 }
 
@@ -584,58 +988,41 @@ export function collectAccounts(
 }
 
 /**
- * Exact 6-card workflow specified by the user in DATA.
- * `[style]` is kept literally as provided.
+ * Clean open-source starter flow (zero hardcoded personal accounts or private details).
  */
 export function createStarterFlows(): FlowProject[] {
   const now = new Date().toISOString();
 
   const rawCards: Omit<FlowCard, 'id' | 'x' | 'y'>[] = [
     {
-      tool: 'claude-cowork',
-      task: 'draft whole spec for skill creation',
+      tool: 'brain',
+      task: 'define goals and acceptance criteria',
       status: 'completed',
-      type: ['markdown', 'python'],
-      account: 'handoff',
-      output: { name: 'spec.zip', format: 'zip' },
+      type: ['markdown'],
+      output: { name: 'brief.md', format: 'any-text' },
     },
     {
       tool: 'claude-code',
-      task: 'create skill from the spec',
-      status: 'completed',
-      type: ['skill-creation'],
-      account: 'handoff',
-      input: { name: '[style]-spec.zip', format: 'zip' },
-      output: { name: '[style].skill', format: 'zip' },
-    },
-    {
-      tool: 'aistudio',
-      task: 'create first 5 videos from skill',
-      status: 'completed',
-      account: 'devagents',
-      output: { name: '5 videos', format: 'mp4' },
-    },
-    {
-      tool: 'brain',
-      task: 'analyze videos and find mistakes with claude/antigravity',
-      status: 'incomplete',
-      actionable_step: 'ask claude for prompt for antigravity to do analysis',
-      output: { name: 'prompt', format: 'any-text' },
-    },
-    {
-      tool: 'claude-cowork',
-      task: 'write prompt for antigravity for frame and motion analysis of videos',
-      status: 'incomplete',
-      account: 'handoff',
-      output: { name: 'prompt.md', format: 'any-text' },
-    },
-    {
-      tool: 'antigravity',
-      task: 'do frame by frame analysis of the mistakes and motion in the video compared to sources',
+      task: 'build core prototype and tests',
       status: 'incomplete',
       type: ['python'],
-      account: 'founder',
-      output: { name: 'motion-mistakes.zip', format: 'zip' },
+      actionable_step: 'run the test suite and check edge cases',
+      output: { name: 'prototype.zip', format: 'zip' },
+    },
+    {
+      tool: 'hand',
+      task: 'share build and collect review notes',
+      status: 'incomplete',
+      output: { name: 'notes.md', format: 'any-text' },
+    },
+    {
+      tool: 'output',
+      task: 'release bundle',
+      status: 'incomplete',
+      outputs: [
+        { name: 'release.zip', format: 'zip' },
+        { name: 'changelog.md', format: 'any-text' },
+      ],
     },
   ];
 
@@ -655,18 +1042,19 @@ export function createStarterFlows(): FlowProject[] {
     });
   }
 
-  const skillWorkflow: FlowProject = {
-    id: 'flow-skill-pipeline',
-    name: 'skill pipeline',
-    slug: 'skill-pipeline',
+  const starterFlow: FlowProject = {
+    id: 'flow-starter',
+    name: 'starter flow',
+    slug: 'starter-flow',
     cards,
     edges,
-    viewport: { x: -856, y: -32, zoom: 0.88 },
+    viewport: { x: 48, y: -24, zoom: 0.88 },
+    version: 1,
     createdAt: now,
     updatedAt: now,
   };
 
-  return [skillWorkflow];
+  return [starterFlow];
 }
 
 /**
@@ -722,9 +1110,11 @@ interface LegacyNodeLike {
   account?: unknown;
   input?: unknown;
   output?: unknown;
+  outputs?: unknown;
   actionable_step?: unknown;
   steps?: unknown;
   stage?: unknown;
+  manualPosition?: unknown;
 }
 
 interface LegacyEdgeLike {
@@ -741,6 +1131,8 @@ interface LegacyProjectLike {
   nodes?: unknown[];
   edges?: LegacyEdgeLike[];
   viewport?: { x?: number; y?: number; zoom?: number };
+  version?: unknown;
+  deletedAt?: unknown;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -840,9 +1232,17 @@ export function migrateFlowProject(raw: unknown): FlowProject | null {
       const status: FlowCardStatus = c.status === 'completed' ? 'completed' : 'incomplete';
       const stage = status === 'incomplete' && isFlowCardStage(c.stage) ? c.stage : undefined;
       const type = Array.isArray(c.type) ? c.type.filter(isTaskTypeId) : undefined;
-      const account = typeof c.account === 'string' ? sanitizeAccountName(c.account) : undefined;
+      const account =
+        tool === 'output'
+          ? undefined
+          : typeof c.account === 'string'
+            ? sanitizeAccountName(c.account)
+            : undefined;
       const input = sanitizeArtifact(c.input);
       const output = sanitizeArtifact(c.output);
+      const outputs = Array.isArray(c.outputs)
+        ? c.outputs.map(sanitizeArtifact).filter((a): a is FlowArtifact => Boolean(a))
+        : undefined;
       const actionable_step =
         typeof c.actionable_step === 'string' && c.actionable_step.trim()
           ? c.actionable_step.trim()
@@ -860,6 +1260,7 @@ export function migrateFlowProject(raw: unknown): FlowProject | null {
             }))
             .filter((s) => s.text.length > 0)
         : undefined;
+      const manualPosition = c.manualPosition === true ? true : undefined;
       cards.push({
         id: cid,
         tool,
@@ -870,8 +1271,10 @@ export function migrateFlowProject(raw: unknown): FlowProject | null {
         ...(account ? { account } : {}),
         ...(input ? { input } : {}),
         ...(output ? { output } : {}),
+        ...(outputs && outputs.length > 0 ? { outputs } : {}),
         ...(actionable_step ? { actionable_step } : {}),
         ...(steps && steps.length > 0 ? { steps } : {}),
+        ...(manualPosition ? { manualPosition } : {}),
         x: typeof c.x === 'number' && Number.isFinite(c.x) ? c.x : 80 + cards.length * CARD_HORIZONTAL_PITCH,
         y: typeof c.y === 'number' && Number.isFinite(c.y) ? c.y : 190,
       });
@@ -896,7 +1299,9 @@ export function migrateFlowProject(raw: unknown): FlowProject | null {
       }
     }
 
-    const laidOutCards = hasCardOverlap(cards) ? layoutFlowCards(cards, edges) : cards;
+    const laidOutCards = hasCardOverlap(cards)
+      ? layoutFlowCards(cards, edges, undefined, { preserveManual: false })
+      : cards;
     return {
       id,
       name,
@@ -904,6 +1309,8 @@ export function migrateFlowProject(raw: unknown): FlowProject | null {
       cards: laidOutCards,
       edges,
       viewport,
+      version: typeof proj.version === 'number' && Number.isFinite(proj.version) ? proj.version : 1,
+      deletedAt: typeof proj.deletedAt === 'string' ? proj.deletedAt : null,
       createdAt: proj.createdAt ?? now,
       updatedAt: proj.updatedAt ?? now,
     };
@@ -1052,11 +1459,13 @@ export function toMinimalCardJson(card: FlowCard): Record<string, unknown> {
   };
   if (card.stage) out.stage = card.stage;
   if (card.type && card.type.length > 0) out.type = card.type;
-  if (card.account) out.account = card.account;
+  if (card.account && card.tool !== 'output') out.account = card.account;
   if (card.input) out.input = card.input;
   if (card.output) out.output = card.output;
+  if (card.outputs && card.outputs.length > 0) out.outputs = card.outputs;
   if (card.actionable_step) out.actionable_step = card.actionable_step;
   if (card.steps && card.steps.length > 0) out.steps = card.steps;
+  if (card.manualPosition) out.manualPosition = true;
   out.x = card.x;
   out.y = card.y;
   return out;

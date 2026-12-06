@@ -78,6 +78,12 @@ interface FlowStore {
   setCardStatus: (cardId: string, status: FlowCardStatus) => boolean;
   toggleCardType: (cardId: string, taskType: TaskTypeId) => void;
   setCardOutput: (cardId: string, output: FlowArtifact | undefined) => void;
+  setCardOutputs: (cardId: string, outputs: FlowArtifact[]) => void;
+  applyRemoteFlows: (
+    flows: FlowProject[],
+    accounts?: string[],
+    activeFlowId?: string | null
+  ) => void;
 
   addCardStep: (cardId: string, text: string) => void;
   updateCardStep: (cardId: string, stepId: string, text: string) => void;
@@ -115,18 +121,11 @@ function readLocalFlows(): FlowProject[] | null {
     if (v2Raw) {
       const parsed = JSON.parse(v2Raw) as unknown;
       if (Array.isArray(parsed) && parsed.length > 0) {
-        // Check if v2 was only untouched default starters; if so, prefer the new 6-card starter
-        const ids = parsed.map((p) => (p as { id?: string })?.id);
-        const isOnlyOldStarter =
-          ids.length <= 2 &&
-          ids.every(
-            (id) => id === 'flow-editx-pipeline' || id === 'flow-agency-site'
-          );
         const migrated = parsed
           .map((item) => migrateFlowProject(item))
           .filter((f): f is FlowProject => f !== null);
-        if (!isOnlyOldStarter && migrated.length > 0) {
-          return [...createStarterFlows(), ...migrated];
+        if (migrated.length > 0) {
+          return migrated;
         }
       }
     }
@@ -221,6 +220,7 @@ function cloneCards(cards: readonly FlowCard[]): FlowCard[] {
     type: c.type ? [...c.type] : undefined,
     input: c.input ? { ...c.input } : undefined,
     output: c.output ? { ...c.output } : undefined,
+    outputs: c.outputs ? c.outputs.map((o) => ({ ...o })) : undefined,
     steps: c.steps ? c.steps.map((s) => ({ ...s })) : undefined,
   }));
 }
@@ -530,8 +530,8 @@ export const useFlowStore = create<FlowStore>((set, get) => {
           cards: cur.cards.map((c) => {
             if (c.id !== cardId) return c;
             const next: FlowCard = { ...c, ...patch };
-            // Keep canonical minimal fields: delete empty optional keys cleanly
-            if (!next.account) delete next.account;
+            // Output cards never hold an account
+            if (next.tool === 'output' || !next.account) delete next.account;
             else next.account = sanitizeAccountName(next.account);
             if (!next.actionable_step || !next.actionable_step.trim()) {
               delete next.actionable_step;
@@ -541,6 +541,9 @@ export const useFlowStore = create<FlowStore>((set, get) => {
             }
             if (!next.output || !next.output.name.trim()) {
               delete next.output;
+            }
+            if (!next.outputs || next.outputs.length === 0) {
+              delete next.outputs;
             }
             return next;
           }),
@@ -554,7 +557,9 @@ export const useFlowStore = create<FlowStore>((set, get) => {
         (cur) => ({
           ...cur,
           cards: cur.cards.map((c) =>
-            c.id === cardId ? { ...c, x: Math.round(x), y: Math.round(y) } : c
+            c.id === cardId
+              ? { ...c, x: Math.round(x), y: Math.round(y), manualPosition: true }
+              : c
           ),
         }),
         { recordHistory, syncRemote: false }
@@ -569,7 +574,19 @@ export const useFlowStore = create<FlowStore>((set, get) => {
         c.id === cardId ? { ...c, x: prevX, y: prevY } : c
       );
       pushUndo(flow, before);
-      persistAll(state.flows, state.accounts, state.activeFlowId, true);
+      const nextFlows = state.flows.map((f) =>
+        f.id === flow.id
+          ? {
+              ...f,
+              cards: f.cards.map((c) =>
+                c.id === cardId ? { ...c, manualPosition: true } : c
+              ),
+              updatedAt: new Date().toISOString(),
+            }
+          : f
+      );
+      set({ flows: nextFlows });
+      persistAll(nextFlows, state.accounts, state.activeFlowId, true);
     },
 
     deleteCard: (cardId) => {
@@ -646,6 +663,55 @@ export const useFlowStore = create<FlowStore>((set, get) => {
         }),
         { recordHistory: true }
       );
+    },
+
+    setCardOutputs: (cardId, outputs) => {
+      const clean = outputs
+        .map((o) => ({ name: o.name.trim(), format: o.format }))
+        .filter((o) => o.name.length > 0);
+      mutateActiveFlow(
+        (cur) => ({
+          ...cur,
+          cards: cur.cards.map((c) => {
+            if (c.id !== cardId) return c;
+            const nextCard = { ...c };
+            if (clean.length > 0) {
+              nextCard.outputs = clean;
+              nextCard.output = clean[0];
+            } else {
+              delete nextCard.outputs;
+              delete nextCard.output;
+            }
+            return nextCard;
+          }),
+        }),
+        { recordHistory: true }
+      );
+    },
+
+    applyRemoteFlows: (remoteFlows, remoteAccounts, preferredActiveId) => {
+      if (!remoteFlows || remoteFlows.length === 0) return;
+      const state = get();
+      const activeStillExists = remoteFlows.some(
+        (f) => f.id === state.activeFlowId
+      );
+      const nextActiveId = activeStillExists
+        ? state.activeFlowId
+        : preferredActiveId &&
+            remoteFlows.some((f) => f.id === preferredActiveId)
+          ? preferredActiveId
+          : remoteFlows[0].id;
+      const mergedAccounts = collectAccounts(
+        remoteFlows,
+        remoteAccounts ?? state.accounts
+      );
+      set({
+        flows: remoteFlows,
+        accounts: mergedAccounts,
+        activeFlowId: nextActiveId,
+        hydrated: true,
+      });
+      persistAll(remoteFlows, mergedAccounts, nextActiveId, false);
     },
 
     addCardStep: (cardId, text) => {

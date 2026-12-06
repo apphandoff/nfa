@@ -31,7 +31,7 @@ export function buildDevPreviewData(mode: 'empty' | 'seeded'): InitialBootData {
       // now (2) -> first becomes Hero, second stays in NOW section
       {
         id: '00000000-0000-4000-8000-000000000001',
-        title: 'Send the invoice to ravi',
+        title: 'Finalize onboarding setup script',
         status: 'now',
         position: 1000,
         mode: 'working',
@@ -41,7 +41,7 @@ export function buildDevPreviewData(mode: 'empty' | 'seeded'): InitialBootData {
       },
       {
         id: '00000000-0000-4000-8000-000000000002',
-        title: 'Call dad before dinner',
+        title: 'Review release checklist before shipping',
         status: 'now',
         position: 2000,
         mode: null,
@@ -127,7 +127,7 @@ export function buildDevPreviewData(mode: 'empty' | 'seeded'): InitialBootData {
       },
       {
         id: '00000000-0000-4000-8000-000000000011',
-        title: 'Hosting invoice confirmation from Alex',
+        title: 'Hosting confirmation from provider',
         status: 'waiting',
         position: 2000,
         completed_at: null,

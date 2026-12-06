@@ -1,62 +1,128 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
+import { verifySameOrigin } from '@/lib/auth/owner';
 import {
-  buildSessionCookieHeader,
   createPinSessionToken,
-  verifySameOrigin,
-  verifySubmittedPin,
+  hasValidPinSession,
+  isPinConfigured,
+  PIN_SESSION_COOKIE,
+  PIN_SESSION_MAX_AGE,
+  savePinToDatabase,
+  verifyConfiguredPin,
 } from '@/lib/auth/pin';
+import { hasFullServerSupabaseConfig } from '@/lib/env';
 
-const RATE_WINDOW_MS = 5 * 60 * 1000;
-const MAX_ATTEMPTS = 15;
-const attempts = new Map<string, { count: number; resetAt: number }>();
-
-function getClientIp(req: Request): string {
-  const fwd = req.headers.get('x-forwarded-for');
-  if (fwd) return fwd.split(',')[0]?.trim() || 'unknown';
-  return req.headers.get('x-real-ip') || 'unknown';
+function attachPinCookie(res: NextResponse, token: string) {
+  res.cookies.set(PIN_SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/',
+    maxAge: PIN_SESSION_MAX_AGE,
+  });
 }
 
-export async function POST(req: Request) {
+export async function GET(req: NextRequest) {
+  const configured = hasFullServerSupabaseConfig();
+  const [hasPin, unlocked] = await Promise.all([
+    isPinConfigured(),
+    hasValidPinSession(req),
+  ]);
+
+  return NextResponse.json(
+    {
+      configured,
+      hasPin,
+      unlocked,
+    },
+    { headers: { 'Cache-Control': 'no-store' } }
+  );
+}
+
+export async function POST(req: NextRequest) {
   if (!verifySameOrigin(req)) {
-    return NextResponse.json({ error: 'invalid origin' }, { status: 403 });
+    return NextResponse.json({ error: 'Invalid origin.' }, { status: 403 });
   }
 
-  const ip = getClientIp(req);
-  const now = Date.now();
-  const record = attempts.get(ip);
-  if (record && record.resetAt > now && record.count >= MAX_ATTEMPTS) {
-    return NextResponse.json({ error: 'too many attempts' }, { status: 429 });
-  }
-
-  let body: unknown;
+  let body: { action?: unknown; pin?: unknown };
   try {
-    body = await req.json();
+    body = (await req.json()) as { action?: unknown; pin?: unknown };
   } catch {
-    return NextResponse.json({ error: 'invalid request' }, { status: 400 });
+    return NextResponse.json({ error: 'Invalid JSON payload.' }, { status: 400 });
   }
 
-  const pin =
-    typeof (body as { pin?: unknown })?.pin === 'string'
-      ? (body as { pin: string }).pin.trim()
-      : '';
+  const action =
+    body.action === 'setup' || body.action === 'change' ? body.action : 'verify';
+  const pin = typeof body.pin === 'string' ? body.pin.trim() : '';
 
   if (!/^\d{4}$/.test(pin)) {
-    return NextResponse.json({ error: 'wrong pin' }, { status: 401 });
+    return NextResponse.json(
+      { error: 'Enter a 4-digit PIN.' },
+      { status: 400 }
+    );
   }
 
-  const valid = await verifySubmittedPin(pin);
+  if (action === 'setup') {
+    const alreadySet = await isPinConfigured();
+    if (alreadySet) {
+      return NextResponse.json(
+        { error: 'A PIN is already set. Unlock with your existing PIN.' },
+        { status: 409 }
+      );
+    }
+    const saved = await savePinToDatabase(pin);
+    if (!saved.ok) {
+      return NextResponse.json({ error: saved.error }, { status: 500 });
+    }
+    const token = await createPinSessionToken();
+    if (!token) {
+      return NextResponse.json(
+        { error: 'Could not create PIN session.' },
+        { status: 500 }
+      );
+    }
+    const res = NextResponse.json({ ok: true });
+    attachPinCookie(res, token);
+    return res;
+  }
+
+  if (action === 'change') {
+    const unlocked = await hasValidPinSession(req);
+    if (!unlocked) {
+      return NextResponse.json({ error: 'Unlock required.' }, { status: 401 });
+    }
+    const saved = await savePinToDatabase(pin);
+    if (!saved.ok) {
+      return NextResponse.json({ error: saved.error }, { status: 500 });
+    }
+    const token = await createPinSessionToken();
+    const res = NextResponse.json({ ok: true });
+    if (token) attachPinCookie(res, token);
+    return res;
+  }
+
+  // Default: verify existing PIN
+  const configured = await isPinConfigured();
+  if (!configured) {
+    return NextResponse.json(
+      { error: 'No PIN set yet. Complete setup first.', needsSetup: true },
+      { status: 409 }
+    );
+  }
+
+  const valid = await verifyConfiguredPin(pin);
   if (!valid) {
-    const nextCount = record && record.resetAt > now ? record.count + 1 : 1;
-    attempts.set(ip, {
-      count: nextCount,
-      resetAt: record && record.resetAt > now ? record.resetAt : now + RATE_WINDOW_MS,
-    });
-    return NextResponse.json({ error: 'wrong pin' }, { status: 401 });
+    return NextResponse.json({ error: 'Incorrect PIN.' }, { status: 401 });
   }
 
-  attempts.delete(ip);
   const token = await createPinSessionToken();
+  if (!token) {
+    return NextResponse.json(
+      { error: 'Could not create PIN session.' },
+      { status: 500 }
+    );
+  }
+
   const res = NextResponse.json({ ok: true });
-  res.headers.set('Set-Cookie', buildSessionCookieHeader(token, req, false));
+  attachPinCookie(res, token);
   return res;
 }

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { buildSessionCookieHeader, verifySameOrigin } from '@/lib/auth/pin';
+import { verifySameOrigin } from '@/lib/auth/owner';
+import { PIN_SESSION_COOKIE } from '@/lib/auth/pin-core';
 
 export async function POST(req: Request) {
   if (!verifySameOrigin(req)) {
@@ -7,6 +8,12 @@ export async function POST(req: Request) {
   }
 
   const res = NextResponse.json({ ok: true });
-  res.headers.set('Set-Cookie', buildSessionCookieHeader('', req, true));
+  res.cookies.set(PIN_SESSION_COOKIE, '', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/',
+    maxAge: 0,
+  });
   return res;
 }

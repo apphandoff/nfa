@@ -205,6 +205,23 @@ export function SettingsMenu() {
 
         <button
           type="button"
+          onClick={() => {
+            setOpen(false);
+            router.push(previewMode ? '/settings?preview=seeded' : '/settings');
+          }}
+          className="flex h-10 w-full cursor-pointer items-center gap-2.5 rounded-[14px] px-3 text-[14px] leading-5 font-[450] text-[var(--text-2)] transition-colors duration-140 hover:bg-[var(--row-hover)] hover:text-[var(--text-1)]"
+        >
+          <HugeiconsIcon
+            icon={icons.settings}
+            size={18}
+            strokeWidth={1.5}
+            color="currentColor"
+          />
+          <span>taste &amp; mcp</span>
+        </button>
+
+        <button
+          type="button"
           onClick={handleSignOut}
           className="flex h-10 w-full cursor-pointer items-center gap-2.5 rounded-[14px] px-3 text-[14px] leading-5 font-[450] text-[var(--text-2)] transition-colors duration-140 hover:bg-[var(--row-hover)] hover:text-[var(--text-1)]"
         >

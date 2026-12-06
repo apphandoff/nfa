@@ -1,8 +1,8 @@
 import type { CanvasMeta } from '@/lib/types';
 
 /**
- * Turns a human board or flow name ("the editx", "This Week!") into a clean URL slug
- * ("the-editx", "this-week"). Falls back to "untitled" when empty.
+ * Turns a human board or flow name ("Launch Plan", "This Week!") into a clean URL slug
+ * ("launch-plan", "this-week"). Falls back to "untitled" when empty.
  */
 export function slugifyName(name: string): string {
   const normalized = name

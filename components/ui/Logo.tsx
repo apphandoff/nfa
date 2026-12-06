@@ -57,6 +57,7 @@ interface LogoProps {
   wordmarkSize?: number;
   showWordmark?: boolean;
   stacked?: boolean;
+  tone?: 'light' | 'dark';
   layoutId?: string;
   className?: string;
 }
@@ -66,14 +67,16 @@ export function Logo({
   wordmarkSize = 18,
   showWordmark = true,
   stacked = false,
+  tone = 'light',
   layoutId,
   className = '',
 }: LogoProps) {
   const gap = stacked ? 16 : Math.round(markSize * 0.4);
+  const toneClass = tone === 'dark' ? 'text-[#1A1A1C]' : 'text-[var(--text-1)]';
 
   return (
     <div
-      className={`inline-flex items-center text-[var(--text-1)] select-none ${
+      className={`inline-flex items-center select-none ${toneClass} ${
         stacked ? 'flex-col' : 'flex-row'
       } ${className}`}
       style={{ gap }}

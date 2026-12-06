@@ -403,81 +403,6 @@ html.tab-hidden .sync-dot-pulse {
 }
 
 /* =========================================================
-   TLDRAW RESKIN (A8, B11-3)
-   Never hide the tldraw watermark.
-   ========================================================= */
-.nfa-tldraw-host {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  background: var(--window);
-}
-
-.nfa-tldraw-host .tl-container,
-.nfa-tldraw-host .tl-theme__dark,
-.nfa-tldraw-host .tl-theme__light {
-  --tl-color-background: var(--window);
-  --color-background: var(--window);
-  --tl-color-grid: var(--hairline);
-  --color-grid: var(--hairline);
-  --tl-color-panel: var(--glass-strong);
-  --color-panel: var(--glass-strong);
-  --tl-color-low: var(--row);
-  --color-low: var(--row);
-  --tl-color-muted-2: var(--row-hover);
-  --color-muted-2: var(--row-hover);
-  --tl-color-text: var(--text-1);
-  --color-text: var(--text-1);
-  --tl-color-text-1: var(--text-1);
-  --color-text-1: var(--text-1);
-  --tl-color-text-3: var(--text-2);
-  --color-text-3: var(--text-2);
-  --tl-color-selected: var(--accent);
-  --color-selected: var(--accent);
-  --tl-color-focus: var(--accent);
-  --color-focus: var(--accent);
-  --tl-color-divider: var(--hairline);
-  --color-divider: var(--hairline);
-  font-family: var(--font-sans);
-}
-
-.nfa-tldraw-host .tl-background {
-  background-color: var(--window) !important;
-}
-
-.nfa-tldraw-host .tlui-style-panel__wrapper,
-.nfa-tldraw-host .tlui-navigation-zone .tlui-buttons__horizontal,
-.nfa-tldraw-host .tlui-popover__content,
-.nfa-tldraw-host .tlui-menu__content {
-  background: var(--glass-strong) !important;
-  backdrop-filter: blur(24px) saturate(140%) !important;
-  -webkit-backdrop-filter: blur(24px) saturate(140%) !important;
-  border: 1px solid var(--glass-edge) !important;
-  box-shadow: inset 0 1px 0 var(--glass-hi), var(--shadow-float) !important;
-  border-radius: 20px !important;
-}
-
-.nfa-tldraw-host .tlui-layout__top__right {
-  padding-top: 38px !important;
-  padding-right: 12px !important;
-}
-
-.nfa-tldraw-host .tlui-navigation-zone,
-.nfa-tldraw-host .tlui-layout__bottom__left {
-  padding-left: 12px !important;
-  padding-bottom: 12px !important;
-  transition: padding-left 280ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-@media (min-width: 640px) {
-  .nfa-tldraw-host .tlui-navigation-zone,
-  .nfa-tldraw-host .tlui-layout__bottom__left {
-    padding-left: var(--nfa-sidebar-offset, 260px) !important;
-    padding-bottom: 16px !important;
-  }
-}
-
-/* =========================================================
    FLOW STUDIO — HOLOGRAPHIC FOIL SHEEN & CONDUIT PULSE
    ========================================================= */
 @keyframes nfa-flow-sheen {
@@ -528,6 +453,212 @@ html.tab-hidden .flow-edge-pulse {
 }
 
 /* =========================================================
+   LIQUID-GOO PIN / OTP (components/ui/pin.tsx)
+   ========================================================= */
+.liq-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.otp {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  user-select: none;
+}
+
+.otp-row {
+  position: relative;
+  display: block;
+  cursor: text;
+}
+
+.otp-goo {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* IMPORTANT: feColorMatrix alpha threshold is 0.5 — .otp-cell MUST use 100% opaque solid colors */
+.otp-cell {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  transform-origin: center center;
+  will-change: transform;
+  transition: background-color 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.otp[data-tone="dark"] .otp-cell {
+  background-color: #1f2430;
+}
+
+.otp[data-tone="dark"][data-focused="true"] .otp-cell {
+  background-color: #252b39;
+}
+
+.otp[data-tone="dark"][data-phase="ok"] .otp-cell {
+  background-color: #f5f5f7;
+}
+
+.otp[data-tone="dark"][data-phase="no"] .otp-cell {
+  background-color: #3a1e24;
+}
+
+.otp[data-tone="light"] .otp-cell {
+  background-color: #ebebf0;
+}
+
+.otp[data-tone="light"][data-focused="true"] .otp-cell {
+  background-color: #e4e4eb;
+}
+
+.otp[data-tone="light"][data-phase="ok"] .otp-cell {
+  background-color: #1a1a1c;
+}
+
+.otp[data-tone="light"][data-phase="no"] .otp-cell {
+  background-color: #fae1e1;
+}
+
+.otp-slot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.otp[data-size="md"] .otp-slot {
+  font-size: 18px;
+}
+
+.otp[data-tone="dark"] .otp-slot {
+  color: #f5f5f7;
+}
+
+.otp[data-tone="dark"][data-phase="no"] .otp-slot {
+  color: #fca5a5;
+}
+
+.otp[data-tone="light"] .otp-slot {
+  color: #1a1a1c;
+}
+
+.otp[data-tone="light"][data-phase="no"] .otp-slot {
+  color: #b83232;
+}
+
+@keyframes otp-digit-rise {
+  from {
+    transform: translateY(7px) scale(0.92);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+}
+
+.otp-digit {
+  display: inline-block;
+  animation: otp-digit-rise 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes otp-caret-blink {
+  0%,
+  45%,
+  100% {
+    opacity: 1;
+  }
+  55%,
+  90% {
+    opacity: 0.25;
+  }
+}
+
+.otp-caret {
+  position: absolute;
+  top: 28%;
+  left: 0;
+  width: 2px;
+  height: 44%;
+  border-radius: 999px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 140ms ease;
+  transform-origin: center center;
+}
+
+.otp[data-tone="dark"] .otp-caret {
+  background-color: #8bb9e6;
+}
+
+.otp[data-tone="light"] .otp-caret {
+  background-color: #1a1a1c;
+}
+
+.otp-caret[data-on="true"] {
+  opacity: 1;
+  animation: otp-caret-blink 1.05s ease-in-out infinite;
+}
+
+.otp-ok {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  pointer-events: none;
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.otp[data-tone="dark"] .otp-ok {
+  color: #0b0d12;
+}
+
+.otp[data-tone="light"] .otp-ok {
+  color: #ffffff;
+}
+
+.otp-field {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  cursor: text;
+  font-size: 16px;
+}
+
+.otp[data-phase="ok"] .otp-field {
+  cursor: default;
+}
+
+/* =========================================================
    REDUCED MOTION (B10-20)
    ========================================================= */
 @media (prefers-reduced-motion: reduce) {
@@ -536,7 +667,9 @@ html.tab-hidden .flow-edge-pulse {
   .sync-dot-pulse,
   .pill-empty-pulse,
   .flow-edge-pulse,
-  .flow-foil-sheen::after {
+  .flow-foil-sheen::after,
+  .otp-digit,
+  .otp-caret[data-on="true"] {
     animation: none !important;
   }
 }

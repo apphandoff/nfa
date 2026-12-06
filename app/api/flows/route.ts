@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import { isAuthenticatedRequest, verifySameOrigin } from '@/lib/auth/pin';
+import { getAuthenticatedOwner, verifySameOrigin } from '@/lib/auth/owner';
 import {
   collectAccounts,
   migrateFlowProject,
@@ -14,8 +14,9 @@ function isMissingRelation(err: { code?: string } | null): boolean {
 }
 
 export async function GET(req: NextRequest) {
-  if (!(await isAuthenticatedRequest(req))) {
-    return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
+  const auth = await getAuthenticatedOwner(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.message }, { status: auth.status });
   }
 
   const supabase = getSupabaseAdmin();
@@ -23,12 +24,16 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ flows: null, accounts: null, localOnly: true });
   }
 
-  // Try dedicated `public.flows` table first
-  const [flowsRes, metaRes] = await Promise.all([
+  const [flowsRes, accountsRes, metaRes] = await Promise.all([
     supabase
       .from('flows')
-      .select('id, name, slug, cards, edges, viewport, created_at, updated_at')
+      .select('id, name, slug, cards, edges, viewport, version, created_at, updated_at, deleted_at')
+      .is('deleted_at', null)
       .order('position', { ascending: true }),
+    supabase
+      .from('flow_accounts')
+      .select('name')
+      .order('name', { ascending: true }),
     supabase
       .from('personal_settings')
       .select('data')
@@ -46,6 +51,7 @@ export async function GET(req: NextRequest) {
           cards: row.cards,
           edges: row.edges,
           viewport: row.viewport,
+          version: typeof row.version === 'number' ? row.version : 1,
           createdAt: row.created_at,
           updatedAt: row.updated_at,
         })
@@ -53,46 +59,29 @@ export async function GET(req: NextRequest) {
       .filter((f): f is FlowProject => f !== null);
 
     const meta = (metaRes.data?.data as { accounts?: string[]; activeFlowId?: string } | null) ?? {};
-    const accounts = collectAccounts(flows, Array.isArray(meta.accounts) ? meta.accounts : []);
+    const tableAccounts =
+      !accountsRes.error && Array.isArray(accountsRes.data)
+        ? accountsRes.data
+            .map((r) => (typeof r.name === 'string' ? r.name : ''))
+            .filter(Boolean)
+        : [];
+    const accounts = collectAccounts(
+      flows,
+      [...tableAccounts, ...(Array.isArray(meta.accounts) ? meta.accounts : [])]
+    );
 
-    return NextResponse.json({
-      flows: flows.length > 0 ? flows : null,
-      accounts,
-      activeFlowId: meta.activeFlowId ?? null,
-    });
+    return NextResponse.json(
+      {
+        flows: flows.length > 0 ? flows : null,
+        accounts,
+        activeFlowId: meta.activeFlowId ?? null,
+      },
+      { headers: { 'Cache-Control': 'no-store' } }
+    );
   }
 
-  // Fallback to `personal_settings` key = 'flows' if 0003_flows.sql isn't applied yet
   if (flowsRes.error && isMissingRelation(flowsRes.error)) {
-    const fallback = await supabase
-      .from('personal_settings')
-      .select('data')
-      .eq('key', 'flows')
-      .maybeSingle();
-
-    if (fallback.error && isMissingRelation(fallback.error)) {
-      return NextResponse.json({ flows: null, accounts: null, localOnly: true });
-    }
-
-    const raw = (fallback.data?.data as {
-      flows?: unknown[];
-      accounts?: string[];
-      activeFlowId?: string;
-    } | null) ?? null;
-
-    if (!raw || !Array.isArray(raw.flows)) {
-      return NextResponse.json({ flows: null, accounts: null });
-    }
-
-    const flows = raw.flows
-      .map((item) => migrateFlowProject(item))
-      .filter((f): f is FlowProject => f !== null);
-
-    return NextResponse.json({
-      flows: flows.length > 0 ? flows : null,
-      accounts: collectAccounts(flows, Array.isArray(raw.accounts) ? raw.accounts : []),
-      activeFlowId: raw.activeFlowId ?? null,
-    });
+    return NextResponse.json({ flows: null, accounts: null, localOnly: true });
   }
 
   return NextResponse.json({ error: 'failed to load flows' }, { status: 500 });
@@ -102,8 +91,9 @@ export async function PUT(req: NextRequest) {
   if (!verifySameOrigin(req)) {
     return NextResponse.json({ error: 'invalid origin' }, { status: 403 });
   }
-  if (!(await isAuthenticatedRequest(req))) {
-    return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
+  const auth = await getAuthenticatedOwner(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.message }, { status: auth.status });
   }
 
   let body: Record<string, unknown>;
@@ -135,7 +125,6 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ ok: true, localOnly: true });
   }
 
-  // Upsert rows into `public.flows` storing minimal card JSON
   const rows = flows.map((flow, idx) => ({
     id: flow.id,
     name: flow.name,
@@ -144,20 +133,36 @@ export async function PUT(req: NextRequest) {
     edges: flow.edges.map((e) => ({ id: e.id, source: e.source, target: e.target })),
     viewport: flow.viewport,
     position: (idx + 1) * 1000,
+    deleted_at: null,
     updated_at: flow.updatedAt,
   }));
 
   const upsertRes = await supabase.from('flows').upsert(rows, { onConflict: 'id' });
 
   if (!upsertRes.error) {
-    // Delete removed flows cleanly
-    const existing = await supabase.from('flows').select('id');
+    // Soft-delete flows removed in the UI so accidental deletions remain recoverable
+    const existing = await supabase
+      .from('flows')
+      .select('id')
+      .is('deleted_at', null);
     const keep = new Set(flows.map((f) => f.id));
-    const toDelete = (existing.data ?? [])
+    const toSoftDelete = (existing.data ?? [])
       .map((r) => r.id as string)
       .filter((id) => !keep.has(id));
-    if (toDelete.length > 0) {
-      await supabase.from('flows').delete().in('id', toDelete);
+    if (toSoftDelete.length > 0) {
+      await supabase
+        .from('flows')
+        .update({ deleted_at: new Date().toISOString() })
+        .in('id', toSoftDelete);
+    }
+
+    if (accounts.length > 0) {
+      await supabase
+        .from('flow_accounts')
+        .upsert(
+          accounts.map((name) => ({ name })),
+          { onConflict: 'name' }
+        );
     }
 
     await supabase.from('personal_settings').upsert({
@@ -168,26 +173,8 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ ok: true });
   }
 
-  // Graceful fallback to `personal_settings` when `flows` table hasn't been migrated yet
   if (isMissingRelation(upsertRes.error)) {
-    const fallbackRes = await supabase.from('personal_settings').upsert({
-      key: 'flows',
-      data: {
-        flows: flows.map((f) => ({
-          ...f,
-          cards: f.cards.map(toMinimalCardJson),
-        })),
-        accounts,
-        activeFlowId,
-      },
-    });
-    if (fallbackRes.error && isMissingRelation(fallbackRes.error)) {
-      return NextResponse.json({ ok: true, localOnly: true });
-    }
-    if (fallbackRes.error) {
-      return NextResponse.json({ error: 'failed to save flows' }, { status: 500 });
-    }
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ ok: true, localOnly: true });
   }
 
   return NextResponse.json({ error: 'failed to save flows' }, { status: 500 });

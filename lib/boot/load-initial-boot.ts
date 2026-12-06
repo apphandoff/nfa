@@ -1,10 +1,7 @@
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
-import {
-  PERSONAL_OWNER_ID,
-  PIN_COOKIE_NAME,
-  verifyPinSessionToken,
-} from '@/lib/auth/pin';
+import { getAuthenticatedOwner } from '@/lib/auth/owner';
+import { checkDatabaseHealth } from '@/lib/db/health';
 import { buildDevPreviewData } from '@/lib/preview-data';
 import { findCanvasBySlug } from '@/lib/slug';
 import { fetchBootDataFromSupabase } from '@/lib/supabase/server-cache';
@@ -63,14 +60,21 @@ export async function loadInitialBoot({
     };
   }
 
-  const cookieStore = await cookies();
-  const pinToken = cookieStore.get(PIN_COOKIE_NAME)?.value;
-  const authed = await verifyPinSessionToken(pinToken);
+  // Check database readiness / schema version first so upgrades & first-run land cleanly in /onboarding
+  const health = await checkDatabaseHealth();
+  if (!health.ready || !health.onboardingCompleted) {
+    redirect('/onboarding');
+  }
 
-  if (!authed) {
+  const ownerAuth = await getAuthenticatedOwner();
+  if (!ownerAuth.ok) {
+    if (ownerAuth.reason === 'not_owner') {
+      redirect('/login?error=not_owner');
+    }
     redirect('/login');
   }
 
+  const cookieStore = await cookies();
   const forceSync = searchParams.sync === '1';
   const prefsFromCookie = parsePrefsCookieValue(
     cookieStore.get(PREFS_COOKIE_NAME)?.value
@@ -87,7 +91,7 @@ export async function loadInitialBoot({
     };
 
     return {
-      userId: PERSONAL_OWNER_ID,
+      userId: ownerAuth.user.id,
       tasks: [],
       canvases: [],
       settings: cookieSettings,
@@ -116,7 +120,7 @@ export async function loadInitialBoot({
   };
 
   return {
-    userId: PERSONAL_OWNER_ID,
+    userId: ownerAuth.user.id,
     tasks: remote.tasks,
     canvases: remote.canvases,
     settings: mergedSettings,

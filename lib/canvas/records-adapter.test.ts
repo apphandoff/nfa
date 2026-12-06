@@ -76,7 +76,7 @@ function makeRealisticTldrawSnapshot(): TLStoreSnapshot {
         growY: 0,
         richText: {
           type: 'doc',
-          content: [{ type: 'paragraph', content: [{ type: 'text', text: 'devagents' }] }],
+          content: [{ type: 'paragraph', content: [{ type: 'text', text: 'workspace' }] }],
         },
         futureUnknownProp: 'must-survive-roundtrip',
       },
@@ -104,7 +104,7 @@ function makeRealisticTldrawSnapshot(): TLStoreSnapshot {
         fontSizeAdjustment: 0,
         url: '',
         scale: 1,
-        text: 'handoff',
+        text: 'primary',
       },
     },
     'shape:text1': {

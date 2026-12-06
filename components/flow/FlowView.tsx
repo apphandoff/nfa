@@ -8,6 +8,7 @@ import {
   canCompleteCard,
   formatShortTaskLabel,
   getCurrentStepIndex,
+  migrateFlowProject,
   orderFlowChain,
   shouldCardWidenOnExpand,
 } from '@/lib/flow/engine';
@@ -17,7 +18,9 @@ import {
   CARD_MIN_HEIGHT,
   CARD_WIDTH,
   type FlowCard,
+  type FlowProject,
 } from '@/lib/flow/types';
+import { createClient } from '@/lib/supabase/client';
 import { useUiStore } from '@/lib/store/ui';
 
 const LS_PROGRESS_POS_KEY = 'nfa:v3:progressPos';
@@ -90,6 +93,8 @@ export function FlowView() {
   const setCardStatus = useFlowStore((s) => s.setCardStatus);
   const toggleCardType = useFlowStore((s) => s.toggleCardType);
   const setCardOutput = useFlowStore((s) => s.setCardOutput);
+  const setCardOutputs = useFlowStore((s) => s.setCardOutputs);
+  const applyRemoteFlows = useFlowStore((s) => s.applyRemoteFlows);
   const addCardStep = useFlowStore((s) => s.addCardStep);
   const updateCardStep = useFlowStore((s) => s.updateCardStep);
   const cycleCardStepStatus = useFlowStore((s) => s.cycleCardStepStatus);
@@ -186,6 +191,106 @@ export function FlowView() {
     });
     return () => window.cancelAnimationFrame(raf);
   }, [hydrateFlows]);
+
+  // Live canvas updates when an MCP agent or another session writes to Supabase
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (useUiStore.getState().previewMode) return;
+
+    let disposed = false;
+    let pullTimer: number | null = null;
+
+    const pullRemote = () => {
+      if (disposed || useUiStore.getState().previewMode) return;
+      void fetch('/api/flows', { credentials: 'same-origin', cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then(
+          (
+            body: {
+              flows?: unknown[];
+              accounts?: string[];
+              activeFlowId?: string | null;
+            } | null
+          ) => {
+            if (disposed || !body || !Array.isArray(body.flows) || body.flows.length === 0) {
+              return;
+            }
+            const migrated = body.flows
+              .map((item) => migrateFlowProject(item))
+              .filter((f): f is FlowProject => f !== null);
+            if (migrated.length > 0) {
+              applyRemoteFlows(migrated, body.accounts, body.activeFlowId);
+            }
+          }
+        )
+        .catch(() => {
+          // Offline or unauthenticated
+        });
+    };
+
+    const schedulePull = () => {
+      if (pullTimer !== null) window.clearTimeout(pullTimer);
+      pullTimer = window.setTimeout(() => {
+        pullTimer = null;
+        pullRemote();
+      }, 150);
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') schedulePull();
+    };
+    window.addEventListener('focus', schedulePull);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    let supabaseClient: ReturnType<typeof createClient> | null = null;
+    let channel: ReturnType<ReturnType<typeof createClient>['channel']> | null = null;
+
+    if (!useUiStore.getState().previewMode) {
+      fetch('/api/realtime/config', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      })
+        .then(async (res) => {
+          if (!res.ok || disposed) return;
+          const cfg = (await res.json()) as {
+            url?: string;
+            publishableKey?: string;
+          };
+          if (disposed || !cfg.url || !cfg.publishableKey) return;
+          supabaseClient = createClient(cfg.url, cfg.publishableKey);
+          channel = supabaseClient
+            .channel('nfa-flows-live')
+            .on(
+              'postgres_changes',
+              { event: '*', schema: 'public', table: 'flows' },
+              () => schedulePull()
+            )
+            .on(
+              'postgres_changes',
+              { event: '*', schema: 'public', table: 'flow_accounts' },
+              () => schedulePull()
+            )
+            .subscribe();
+        })
+        .catch(() => {
+          // Realtime optional if offline or unauthenticated
+        });
+    }
+
+    return () => {
+      disposed = true;
+      if (pullTimer !== null) window.clearTimeout(pullTimer);
+      window.removeEventListener('focus', schedulePull);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (channel && supabaseClient) {
+        try {
+          void supabaseClient.removeChannel(channel);
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    };
+  }, [applyRemoteFlows]);
 
   // Sync local viewport & clean URL slug whenever active flow switches
   useEffect(() => {
@@ -552,21 +657,20 @@ export function FlowView() {
     setContextMenu({ cardId, x, y });
   }
 
-  function handleAddNewCard() {
+  function handleAddNewCard(tool?: 'output') {
     const stage = stageRef.current;
     let created: FlowCard | null = null;
     if (cards.length === 0 && stage) {
       const centerX = (stage.clientWidth / 2 - panZoom.x) / panZoom.zoom - CARD_WIDTH / 2;
       const centerY = (stage.clientHeight / 2 - panZoom.y) / panZoom.zoom - CARD_MIN_HEIGHT / 2;
-      created = addCard({ x: centerX, y: centerY });
+      created = addCard({ x: centerX, y: centerY, ...(tool ? { tool } : {}) });
     } else {
-      created = addCard();
+      created = addCard(tool ? { tool } : undefined);
     }
     setAddMenuOpen(false);
     setAddingAccount(false);
     if (created) {
       setNewlyCreatedCardId(created.id);
-      // Smoothly bring the newly created card into view
       const el = stageRef.current;
       if (el) {
         const zoom = Math.max(0.78, Math.min(1.0, panZoomRef.current.zoom));
@@ -837,6 +941,7 @@ export function FlowView() {
               onSetStatus={setCardStatus}
               onToggleType={toggleCardType}
               onSetOutput={setCardOutput}
+              onSetOutputs={setCardOutputs}
               onAddAccount={addAccount}
               onAddSubStep={addCardStep}
               onUpdateSubStep={updateCardStep}
@@ -1163,7 +1268,7 @@ export function FlowView() {
               ? { left: progressPos.x, top: progressPos.y }
               : { right: 32, bottom: 72 }
           }
-          className="absolute z-20 cursor-grab active:cursor-grabbing"
+          className="absolute z-20 cursor-grab rounded-[16px] bg-[#F7F7FA]/82 px-3 py-2 backdrop-blur-[6px] active:cursor-grabbing"
         >
           <RailToc
             items={progressItems}
@@ -1195,7 +1300,7 @@ export function FlowView() {
               <button
                 type="button"
                 data-testid="flow-menu-add-card"
-                onClick={handleAddNewCard}
+                onClick={() => handleAddNewCard()}
                 className="flex w-full cursor-pointer items-center gap-2.5 rounded-[12px] px-3 py-2 text-left text-[13.5px] font-medium text-[#1A1A1C] transition-colors hover:bg-[#F3F3F6]"
               >
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="text-[#6B6B72]">
@@ -1203,6 +1308,19 @@ export function FlowView() {
                   <path d="M8 6V10M6 8H10" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
                 </svg>
                 <span>Add card</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="flow-menu-add-output-card"
+                onClick={() => handleAddNewCard('output')}
+                className="flex w-full cursor-pointer items-center gap-2.5 rounded-[12px] px-3 py-2 text-left text-[13.5px] font-medium text-[#1A1A1C] transition-colors hover:bg-[#F3F3F6]"
+              >
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="text-[#6B6B72]">
+                  <path d="M2.5 5.4L8 2.6L13.5 5.4V10.6L8 13.4L2.5 10.6V5.4Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+                  <path d="M2.5 5.4L8 8.2L13.5 5.4M8 8.2V13.4" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+                </svg>
+                <span>Add output</span>
               </button>
 
               {addingAccount ? (

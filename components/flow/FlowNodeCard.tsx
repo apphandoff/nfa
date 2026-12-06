@@ -21,6 +21,7 @@ import {
   FLOW_TOOLS,
   OUTPUT_FORMATS,
   TASK_TYPES,
+  getCardOutputs,
   type FlowArtifact,
   type FlowCard,
   type FlowCardStage,
@@ -50,6 +51,7 @@ interface FlowNodeCardProps {
   onSetStatus: (cardId: string, nextStatus: FlowCardStatus) => boolean;
   onToggleType: (cardId: string, taskType: TaskTypeId) => void;
   onSetOutput: (cardId: string, output: FlowArtifact | undefined) => void;
+  onSetOutputs?: (cardId: string, outputs: FlowArtifact[]) => void;
   onAddAccount: (rawName: string) => string | null;
   onAddSubStep: (cardId: string, text: string) => void;
   onUpdateSubStep: (cardId: string, stepId: string, text: string) => void;
@@ -86,6 +88,7 @@ export function FlowNodeCard({
   onSetStatus,
   onToggleType,
   onSetOutput,
+  onSetOutputs,
   onAddAccount,
   onAddSubStep,
   onUpdateSubStep,
@@ -94,6 +97,7 @@ export function FlowNodeCard({
 }: FlowNodeCardProps) {
   const reduced = useReducedMotion();
   const isCompleted = card.status === 'completed';
+  const isOutputCard = card.tool === 'output';
   const visualStatus = resolveCardVisualStatus(card, canComplete);
 
   const [editingTask, setEditingTask] = useState(autoFocusTask);
@@ -104,6 +108,10 @@ export function FlowNodeCard({
   const [outputFormatDraft, setOutputFormatDraft] = useState<OutputFormatId>(
     card.output?.format ?? 'any-text'
   );
+  const [addingOutputItem, setAddingOutputItem] = useState(false);
+  const [newOutputItemDraft, setNewOutputItemDraft] = useState('');
+  const [editingOutputIdx, setEditingOutputIdx] = useState<number | null>(null);
+  const [editingOutputItemDraft, setEditingOutputItemDraft] = useState('');
 
   const [editingStep, setEditingStep] = useState(false);
   const [stepDraft, setStepDraft] = useState(card.actionable_step ?? '');
@@ -204,6 +212,7 @@ export function FlowNodeCard({
 
   const hasActionableStep = Boolean(card.actionable_step?.trim()) || editingStep;
   const hasOutput = Boolean(card.output?.name?.trim());
+  const cardOutputs = getCardOutputs(card);
   const hasTypes = Boolean(card.type && card.type.length > 0);
   const steps = card.steps ?? [];
   const hasSteps = steps.length > 0 || addingSubStep;
@@ -218,10 +227,60 @@ export function FlowNodeCard({
   const isInteracting =
     editingTask ||
     editingOutput ||
+    addingOutputItem ||
+    editingOutputIdx !== null ||
     editingStep ||
     addingSubStep ||
     Boolean(editingSubStepId) ||
     openMenu !== null;
+
+  function commitMultiOutputs(next: FlowArtifact[]) {
+    if (onSetOutputs) {
+      onSetOutputs(card.id, next);
+    } else if (next.length > 0) {
+      onUpdateCard(card.id, { outputs: next, output: next[0] });
+    } else {
+      onUpdateCard(card.id, { outputs: undefined, output: undefined });
+    }
+  }
+
+  function handleAddOutputItem(keepOpen = false) {
+    const clean = newOutputItemDraft.trim();
+    if (clean) {
+      commitMultiOutputs([
+        ...cardOutputs,
+        { name: clean, format: inferOutputFormat(clean) },
+      ]);
+      setNewOutputItemDraft('');
+      if (keepOpen) return;
+    }
+    setAddingOutputItem(false);
+  }
+
+  function handleCommitEditOutputItem(idx: number) {
+    const clean = editingOutputItemDraft.trim();
+    if (!clean) {
+      commitMultiOutputs(cardOutputs.filter((_, i) => i !== idx));
+    } else {
+      commitMultiOutputs(
+        cardOutputs.map((o, i) =>
+          i === idx ? { name: clean, format: inferOutputFormat(clean) } : o
+        )
+      );
+    }
+    setEditingOutputIdx(null);
+    setEditingOutputItemDraft('');
+  }
+
+  function handleCycleOutputItemFormat(idx: number) {
+    commitMultiOutputs(
+      cardOutputs.map((o, i) => {
+        if (i !== idx) return o;
+        const pos = OUTPUT_FORMATS.indexOf(o.format);
+        return { ...o, format: OUTPUT_FORMATS[(pos + 1) % OUTPUT_FORMATS.length] };
+      })
+    );
+  }
 
   function cancelPendingClickExpand() {
     if (clickTimerRef.current !== null) {
@@ -441,7 +500,294 @@ export function FlowNodeCard({
     );
   }
 
-  const whiteCardInner = (
+  const whiteCardInner = isOutputCard ? (
+    <div
+      data-card-kind="output"
+      className={`relative flex min-h-[196px] flex-col justify-between px-6 pt-5 pb-5 transition-[background-color,box-shadow,opacity] duration-200 ${
+        hasActionableStep ? 'rounded-[17px]' : 'rounded-[20px]'
+      } ${
+        isCompleted
+          ? 'bg-[#F4FAF6] shadow-[0_12px_32px_-16px_rgba(24,78,48,0.11),0_2px_6px_-2px_rgba(24,78,48,0.04)] ring-1 ring-[#2B9A5B]/[0.2]'
+          : expanded || selected
+            ? 'bg-[#F8F8FA] shadow-[0_20px_48px_-14px_rgba(18,18,24,0.14),0_2px_8px_-2px_rgba(18,18,24,0.06)] ring-1 ring-[#1A1A1C]/[0.11]'
+            : 'bg-[#F8F8FA] shadow-[0_14px_34px_-16px_rgba(18,18,24,0.09),0_2px_6px_-2px_rgba(18,18,24,0.04)] ring-1 ring-[#1A1A1C]/[0.06] hover:shadow-[0_18px_42px_-14px_rgba(18,18,24,0.12)]'
+      }`}
+    >
+      {/* Output Card Header: NO tool icon, NO account — quiet title + add output + status ring */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 pt-0.5">
+          {editingTask ? (
+            <textarea
+              ref={taskTextareaRef}
+              rows={2}
+              aria-label="edit output card title"
+              data-testid={`card-task-input-${card.id}`}
+              value={taskDraft}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => setTaskDraft(e.target.value)}
+              onBlur={commitTask}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  commitTask();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setTaskDraft(card.task);
+                  setEditingTask(false);
+                }
+              }}
+              className="block w-full resize-none overflow-hidden bg-transparent p-0 text-[18px] leading-[1.35] font-medium tracking-[-0.015em] text-[#1A1A1C] focus:outline-none"
+            />
+          ) : (
+            <div
+              data-testid={`card-task-${card.id}`}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onSelect(card.id);
+                beginEditTask();
+              }}
+              className={`w-full text-left text-[18px] leading-[1.35] font-medium tracking-[-0.015em] ${
+                isCompleted
+                  ? 'text-[#6A7870]'
+                  : card.task
+                    ? 'text-[#1A1A1C]'
+                    : 'text-[#9A9AA4]'
+              }`}
+            >
+              {card.task || '\u00A0'}
+            </div>
+          )}
+        </div>
+
+        <div className="relative flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-label="add output item"
+            data-testid={`output-card-add-item-${card.id}`}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              cancelPendingClickExpand();
+              onSelect(card.id);
+              setAddingOutputItem(true);
+            }}
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-[9px] text-[#7A7A84] transition-colors hover:bg-[#ECECF0] hover:text-[#1A1A1C]"
+          >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M8 3.2V12.8M3.2 8H12.8"
+                stroke="currentColor"
+                strokeWidth="1.65"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            aria-label={`card status ${visualStatus.kind}`}
+            aria-expanded={openMenu === 'status'}
+            data-testid={`card-status-${card.id}`}
+            data-status-kind={visualStatus.kind}
+            data-status-progress={visualStatus.progress.toFixed(2)}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              cancelPendingClickExpand();
+              onSelect(card.id);
+              setOpenMenu((cur) => (cur === 'status' ? null : 'status'));
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              cancelPendingClickExpand();
+            }}
+            className="-mr-1.5 flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-transform duration-150 hover:scale-[1.08] active:scale-[0.94]"
+          >
+            <CardStatusGlyph
+              kind={visualStatus.kind}
+              progress={visualStatus.progress}
+              size={20}
+              withHalo
+            />
+          </button>
+
+          <AnimatePresence>
+            {openMenu === 'status' && (
+              <motion.div
+                data-testid={`card-status-menu-${card.id}`}
+                initial={reduced ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.95 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.95 }}
+                transition={{ duration: 0.14 }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                className="absolute top-10 -right-1.5 z-40 flex items-center gap-1 rounded-full bg-white p-1.5 shadow-[0_14px_34px_-10px_rgba(18,18,24,0.2),0_2px_8px_-2px_rgba(18,18,24,0.06)] ring-1 ring-black/[0.06]"
+              >
+                {(
+                  [
+                    { id: 'draft', label: 'draft' },
+                    { id: 'in-progress', label: 'in progress' },
+                    { id: 'in-review', label: 'in review' },
+                  ] as const
+                ).map((option) => {
+                  const active = !isCompleted && visualStatus.kind === option.id;
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      aria-label={`set status ${option.label}`}
+                      data-testid={`card-status-opt-${card.id}-${option.id}`}
+                      onClick={() => {
+                        if (isCompleted) onSetStatus(card.id, 'incomplete');
+                        onUpdateCard(card.id, { stage: option.id as FlowCardStage });
+                        setOpenMenu(null);
+                      }}
+                      className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-transform duration-150 hover:scale-105 ${
+                        active ? 'ring-1.5 ring-[#1A1A1C]/20' : ''
+                      }`}
+                    >
+                      <CardStatusGlyph kind={option.id} size={18} withHalo />
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  aria-label="set status completed"
+                  data-testid={`card-status-opt-${card.id}-completed`}
+                  disabled={!isCompleted && !canComplete}
+                  onClick={() => {
+                    if (isCompleted) {
+                      setOpenMenu(null);
+                      return;
+                    }
+                    if (!canComplete) return;
+                    onSetStatus(card.id, 'completed');
+                    setOpenMenu(null);
+                  }}
+                  className={`flex h-8 w-8 items-center justify-center rounded-full transition-transform duration-150 ${
+                    isCompleted || canComplete
+                      ? 'cursor-pointer hover:scale-105'
+                      : 'cursor-not-allowed opacity-35'
+                  } ${isCompleted ? 'ring-1.5 ring-[#53AE64]/45' : ''}`}
+                >
+                  <CardStatusGlyph kind="completed" size={18} withHalo />
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      </div>
+
+      {/* Output Deliverables List (1..N items) */}
+      <div className="mt-4 flex flex-col gap-1.5">
+        {cardOutputs.map((artifact, idx) => (
+          <div
+            key={`${artifact.name}-${idx}`}
+            data-testid={`output-card-item-${card.id}-${idx}`}
+            className="group/out flex items-center gap-2 rounded-[10px] bg-white/90 px-2.5 py-1.5 ring-1 ring-[#1A1A1C]/[0.05]"
+          >
+            <button
+              type="button"
+              aria-label={`change format (${artifact.format})`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleCycleOutputItemFormat(idx);
+              }}
+              className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[7px] hover:bg-[#F3F3F6]"
+            >
+              <OutputFormatIcon format={artifact.format} size={16} muted={isCompleted} />
+            </button>
+            {editingOutputIdx === idx ? (
+              <input
+                autoFocus
+                type="text"
+                aria-label="edit output item"
+                value={editingOutputItemDraft}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => setEditingOutputItemDraft(e.target.value)}
+                onBlur={() => handleCommitEditOutputItem(idx)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleCommitEditOutputItem(idx);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditingOutputIdx(null);
+                  }
+                }}
+                className="min-w-0 flex-1 bg-transparent text-[14px] text-[#1A1A1C] focus:outline-none"
+              />
+            ) : (
+              <span
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  cancelPendingClickExpand();
+                  setEditingOutputIdx(idx);
+                  setEditingOutputItemDraft(artifact.name);
+                }}
+                className={`min-w-0 flex-1 truncate text-[14px] leading-[1.35] ${
+                  isCompleted ? 'text-[#78887F]' : 'text-[#2C2C32]'
+                }`}
+              >
+                {artifact.name}
+              </span>
+            )}
+            <button
+              type="button"
+              aria-label={`remove ${artifact.name}`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                commitMultiOutputs(cardOutputs.filter((_, i) => i !== idx));
+              }}
+              className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#A0A0AA] opacity-0 transition-opacity group-hover/out:opacity-100 hover:bg-[#F3F3F6] hover:text-[#1A1A1C]"
+            >
+              <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M3 3L9 9M9 3L3 9" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
+            </button>
+          </div>
+        ))}
+
+        {addingOutputItem && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className="flex items-center gap-2 rounded-[10px] bg-white px-2.5 py-1.5 ring-1 ring-[#1A1A1C]/[0.1]"
+          >
+            <OutputFormatIcon
+              format={inferOutputFormat(newOutputItemDraft)}
+              size={16}
+            />
+            <input
+              autoFocus
+              type="text"
+              aria-label="new output item"
+              data-testid={`output-card-new-input-${card.id}`}
+              value={newOutputItemDraft}
+              onChange={(e) => setNewOutputItemDraft(e.target.value)}
+              onBlur={() => handleAddOutputItem(false)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddOutputItem(true);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setNewOutputItemDraft('');
+                  setAddingOutputItem(false);
+                }
+              }}
+              placeholder="file or deliverable…"
+              className="min-w-0 flex-1 bg-transparent text-[14px] text-[#1A1A1C] placeholder:text-[#A0A0AA] focus:outline-none"
+            />
+          </div>
+        )}
+      </div>
+    </div>
+  ) : (
     <div
       className={`relative flex min-h-[196px] flex-col justify-between px-6 pt-5 pb-5 transition-[background-color,box-shadow,opacity] duration-200 ${
         hasActionableStep ? 'rounded-[17px]' : 'rounded-[20px]'

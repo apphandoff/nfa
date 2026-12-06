@@ -1,169 +1,151 @@
+import { cookies } from 'next/headers';
 import type { NextRequest } from 'next/server';
+import { verifySameOrigin } from '@/lib/auth/owner';
+import {
+  buildPinSigningSecret,
+  extractCookieValue,
+  hashPinForStorage,
+  PIN_SESSION_COOKIE,
+  PIN_SESSION_MAX_AGE,
+  signPinSessionToken,
+  verifyPinSessionToken,
+  verifyPinValue,
+  verifyStoredPinHash,
+} from '@/lib/auth/pin-core';
+import { getAppPin, getSupabaseSecretKey } from '@/lib/env';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 
-export const PIN_COOKIE_NAME = 'nfa_pin_session';
-export const PERSONAL_OWNER_ID = '00000000-0000-4000-8000-000000000000';
-const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
-
-const globalForPin = globalThis as unknown as {
-  __nfaFallbackSecret?: string;
+export {
+  PIN_SESSION_COOKIE,
+  PIN_SESSION_MAX_AGE,
+  verifyPinValue,
+  verifySameOrigin,
 };
 
-function getSigningSecret(): string {
-  const configured =
-    process.env.NFA_SESSION_SECRET?.trim() ||
-    process.env.SUPABASE_SECRET_KEY?.trim();
-  if (configured && configured.length >= 16) {
-    return configured;
-  }
-  if (!globalForPin.__nfaFallbackSecret) {
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-    globalForPin.__nfaFallbackSecret = Array.from(bytes, (b) =>
-      b.toString(16).padStart(2, '0')
-    ).join('');
-  }
-  return globalForPin.__nfaFallbackSecret;
+function getCurrentPinSigningSecret(): string | null {
+  const secretKey = getSupabaseSecretKey() || getAppPin();
+  if (!secretKey) return null;
+  return buildPinSigningSecret(secretKey);
 }
 
-const DEFAULT_PIN_SALT = 'nfa:personal-pin:v1:';
-const DEFAULT_PIN_DIGEST_HEX =
-  '974d31dc711e3f47a5b8265cfcdd24fe711c866d41f3d58ddf34bf984122406b';
-
-async function sha256Hex(message: string): Promise<string> {
-  const enc = new TextEncoder();
-  const digest = await crypto.subtle.digest('SHA-256', enc.encode(message));
-  return Array.from(new Uint8Array(digest), (b) =>
-    b.toString(16).padStart(2, '0')
-  ).join('');
-}
-
-export async function verifySubmittedPin(submitted: string): Promise<boolean> {
-  const envPin = process.env.NFA_PIN?.trim();
-  if (envPin && /^\d{4}$/.test(envPin)) {
-    return constantTimeEqual(submitted, envPin);
+/**
+ * Reads the salted PBKDF2 PIN hash stored in Supabase `app_meta` (key = 'app_pin_hash').
+ */
+export async function getStoredPinHash(): Promise<string | null> {
+  const admin = getSupabaseAdmin();
+  if (!admin) return null;
+  try {
+    const { data, error } = await admin
+      .from('app_meta')
+      .select('value')
+      .eq('key', 'app_pin_hash')
+      .maybeSingle();
+    if (error || !data) return null;
+    const hash = (data.value as { hash?: unknown } | null)?.hash;
+    return typeof hash === 'string' && hash.length > 0 ? hash : null;
+  } catch {
+    return null;
   }
-  const digest = await sha256Hex(`${DEFAULT_PIN_SALT}${submitted}`);
-  return constantTimeEqual(digest, DEFAULT_PIN_DIGEST_HEX);
 }
 
-export function constantTimeEqual(a: string, b: string): boolean {
-  const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
-  const maxLen = Math.max(ab.length, bb.length);
-  let diff = ab.length ^ bb.length;
-  for (let i = 0; i < maxLen; i += 1) {
-    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+export async function isPinConfigured(): Promise<boolean> {
+  if (getAppPin()) return true;
+  const stored = await getStoredPinHash();
+  return Boolean(stored);
+}
+
+/**
+ * Saves a newly chosen 4-digit PIN (salted PBKDF2-SHA256) into Supabase `app_meta`.
+ */
+export async function savePinToDatabase(
+  pin: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const clean = pin.trim();
+  if (!/^\d{4}$/.test(clean)) {
+    return { ok: false, error: 'PIN must be exactly 4 digits.' };
   }
-  return diff === 0;
-}
-
-async function hmacSha256Hex(secret: string, message: string): Promise<string> {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
+  const admin = getSupabaseAdmin();
+  if (!admin) {
+    return {
+      ok: false,
+      error: 'Configure SUPABASE_PROJECT_URL, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY first.',
+    };
+  }
+  const hash = await hashPinForStorage(clean);
+  const { error } = await admin.from('app_meta').upsert(
+    {
+      key: 'app_pin_hash',
+      value: { hash, updated_at: new Date().toISOString() },
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'key' }
   );
-  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
-  return Array.from(new Uint8Array(sig), (b) =>
-    b.toString(16).padStart(2, '0')
-  ).join('');
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true };
 }
 
-export async function createPinSessionToken(): Promise<string> {
-  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
-  const payload = `nfa:v1:${exp}`;
-  const sig = await hmacSha256Hex(getSigningSecret(), payload);
-  return `${payload}.${sig}`;
+/**
+ * Verifies a candidate PIN against the DB-stored PBKDF2 hash (preferred) or optional APP_PIN env override.
+ */
+export async function verifyConfiguredPin(candidate: string): Promise<boolean> {
+  const clean = candidate.trim();
+  if (!clean) return false;
+
+  const storedHash = await getStoredPinHash();
+  if (storedHash) {
+    return verifyStoredPinHash(clean, storedHash);
+  }
+
+  const envPin = getAppPin();
+  if (envPin) {
+    return verifyPinValue(clean, envPin);
+  }
+
+  return false;
 }
 
-export async function verifyPinSessionToken(
-  token: string | undefined | null
+export async function createPinSessionToken(): Promise<string | null> {
+  const secret = getCurrentPinSigningSecret();
+  if (!secret) return null;
+  return signPinSessionToken(secret);
+}
+
+export async function hasValidPinSession(
+  req?: Request | NextRequest
 ): Promise<boolean> {
-  if (!token || typeof token !== 'string') return false;
-  const dotIdx = token.lastIndexOf('.');
-  if (dotIdx <= 0) return false;
-  const payload = token.slice(0, dotIdx);
-  const sig = token.slice(dotIdx + 1);
-  if (!payload.startsWith('nfa:v1:') || !/^[0-9a-f]{64}$/.test(sig)) {
-    return false;
-  }
+  const secret = getCurrentPinSigningSecret();
+  if (!secret) return false;
 
-  const expStr = payload.slice('nfa:v1:'.length);
-  const exp = Number.parseInt(expStr, 10);
-  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) {
-    return false;
-  }
-
-  const expectedSig = await hmacSha256Hex(getSigningSecret(), payload);
-  return constantTimeEqual(sig, expectedSig);
-}
-
-export function isRequestHttps(req: Request | NextRequest): boolean {
-  const proto = req.headers.get('x-forwarded-proto');
-  if (proto) {
-    return proto.split(',')[0]?.trim().toLowerCase() === 'https';
-  }
-  const origin = req.headers.get('origin');
-  if (origin?.startsWith('https://')) return true;
-  const referer = req.headers.get('referer');
-  if (referer?.startsWith('https://')) return true;
-  try {
-    return new URL(req.url).protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-export function verifySameOrigin(req: Request): boolean {
-  const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
-  if (secFetchSite === 'same-origin') return true;
-  if (secFetchSite === 'cross-site') return false;
-
-  const origin = req.headers.get('origin');
-  if (!origin) return true;
-  try {
-    const originHost = new URL(origin).host;
-    const candidates = [
-      req.headers.get('x-forwarded-host')?.split(',')[0]?.trim(),
-      req.headers.get('host')?.trim(),
-    ].filter(Boolean) as string[];
-    if (candidates.includes(originHost)) return true;
-
-    const referer = req.headers.get('referer');
-    if (referer && new URL(referer).host === originHost) return true;
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-export function buildSessionCookieHeader(
-  token: string,
-  req: Request,
-  clear = false
-): string {
-  const https = isRequestHttps(req);
-  const maxAge = clear ? 0 : SESSION_TTL_SECONDS;
-  const value = clear ? '' : token;
-  const parts = [
-    `${PIN_COOKIE_NAME}=${value}`,
-    'Path=/',
-    'HttpOnly',
-    `Max-Age=${maxAge}`,
-  ];
-  if (https) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  let token: string | undefined;
+  if (req && 'cookies' in req && typeof req.cookies?.get === 'function') {
+    token = req.cookies.get(PIN_SESSION_COOKIE)?.value;
+  } else if (req) {
+    token = extractCookieValue(req.headers.get('cookie'), PIN_SESSION_COOKIE);
   } else {
-    parts.push('SameSite=Lax');
+    try {
+      const store = await cookies();
+      token = store.get(PIN_SESSION_COOKIE)?.value;
+    } catch {
+      return false;
+    }
   }
-  return parts.join('; ');
+
+  return verifyPinSessionToken(token, secret);
 }
 
-export async function isAuthenticatedRequest(req: NextRequest): Promise<boolean> {
-  const token = req.cookies.get(PIN_COOKIE_NAME)?.value;
-  return verifyPinSessionToken(token);
+/**
+ * Checks whether a browser or API request is authenticated via a valid PIN session cookie
+ * or OAuth 2.1 Bearer token.
+ */
+export async function isAuthenticatedRequest(
+  req: NextRequest
+): Promise<boolean> {
+  if (await hasValidPinSession(req)) {
+    return true;
+  }
+  const { getAuthenticatedOwner } = await import('@/lib/auth/owner');
+  const result = await getAuthenticatedOwner(req);
+  return result.ok;
 }
